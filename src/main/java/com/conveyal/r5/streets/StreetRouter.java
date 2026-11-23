@@ -2,6 +2,7 @@ package com.conveyal.r5.streets;
 
 import com.conveyal.gtfs.flex.OnDemand;
 import com.conveyal.gtfs.flex.OnDemandPlaceFilter;
+import com.conveyal.r5.analyst.cluster.RegionalTask;
 import com.conveyal.r5.api.util.LegMode;
 import com.conveyal.r5.common.SphericalDistanceLibrary;
 import com.conveyal.r5.point_to_point.builder.PointToPointQuery;
@@ -31,6 +32,7 @@ import java.io.FileOutputStream;
 import java.io.OutputStream;
 import java.io.PrintStream;
 import java.io.Serializable;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Comparator;
@@ -52,6 +54,10 @@ public class StreetRouter implements Cloneable {
     private static final Logger LOG = LoggerFactory.getLogger(StreetRouter.class);
 
     private static final boolean DEBUG_OUTPUT = false;
+
+    // Opt in at JVM startup while the duration-only queue is experimental.
+    private static final boolean CAR_DURATION_BUCKETS = Boolean.getBoolean("r5.experimental.carDurationBuckets");
+    private static final int MAX_BUCKET_SECONDS = 180 * 60;
 
     /** A special value for the search target vertex: do not stop the search at any particular vertex. */
     public static final int ALL_VERTICES = -1;
@@ -169,6 +175,7 @@ public class StreetRouter implements Cloneable {
 
     /// The queue is prioritized by the specified optimization objective variable.
     PriorityQueue<State> queue = new PriorityQueue<>(stateComparator);
+    private boolean routingCopy;
 
     /**
      * If you set this to a non-negative number, the search will end at the vertex with the given index,
@@ -494,7 +501,10 @@ public class StreetRouter implements Cloneable {
      * because it always implies a resource limiting problem.
      */
     public void route () {
+        route(CAR_DURATION_BUCKETS);
+    }
 
+    void route (boolean enableBuckets) {
         long startTime = System.currentTimeMillis();
 
         final int distanceLimitMm;
@@ -559,6 +569,64 @@ public class StreetRouter implements Cloneable {
             LOG.warn("Routing without first setting an origin, no search will happen.");
         }
 
+        DurationBuckets buckets = enableBuckets ? initialDurationBuckets() : null;
+        if (buckets != null) {
+            try {
+                search(distanceLimitMm, tmpTimeLimitSeconds, tmpLegTimeLimitSeconds, buckets);
+                queue.clear();
+                LOG.debug("Completed car duration search with buckets");
+            } catch (RetryWithHeap ignored) {
+                // The original heap still contains the seeds in their original heap positions.
+                bestStatesAtEdge.clear();
+                for (State seed : queue) {
+                    if (seed.backEdge >= 0) bestStatesAtEdge.put(seed.backEdge, seed);
+                }
+                LOG.debug("Replaying car duration search with heap");
+                search(distanceLimitMm, tmpTimeLimitSeconds, tmpLegTimeLimitSeconds, null);
+            }
+        } else {
+            search(distanceLimitMm, tmpTimeLimitSeconds, tmpLegTimeLimitSeconds, null);
+        }
+        long routingTimeMsec = System.currentTimeMillis() - startTime;
+        LOG.debug("Routing took {} msec", routingTimeMsec);
+    }
+
+    DurationBuckets initialDurationBuckets () {
+        if (!(profileRequest instanceof RegionalTask task) ||
+                !task.recordTimes || task.oneToOne || task.recordAccessibility || task.makeTauiSite ||
+                task.includePathResults || task.hasTransit() || task.hasFlag("ON_DEMAND") || task.reverseSearch ||
+                task.directModes == null || task.directModes.size() != 1 || !task.directModes.contains(LegMode.CAR) ||
+                !task.directModes.equals(task.accessModes) || streetMode != StreetMode.CAR ||
+                quantityToMinimize != State.RoutingVariable.DURATION_SECONDS ||
+                routingCopy || toVertex != ALL_VERTICES || destinationSplit != null ||
+                bestValueAtDestination != Integer.MAX_VALUE || distanceLimitMeters != 0 ||
+                legTimeLimitSeconds != 0 || timeLimitSeconds <= 0 || timeLimitSeconds > MAX_BUCKET_SECONDS ||
+                transitStopSearch || flagSearch != null || routingVisitor != null || DEBUG_OUTPUT ||
+                timeCalculator == null || timeCalculator.getClass() != BasicTraversalTimeCalculator.class ||
+                queue.isEmpty() || queue.size() > 2) {
+            return null;
+        }
+        int splitSeeds = 0;
+        for (State seed : queue) {
+            if (seed.backState != null || seed.durationBeforeLegSeconds != 0 || seed.streetMode != StreetMode.CAR ||
+                    seed.heuristic != 0 || seed.durationSeconds < 0 || seed.durationSeconds >= timeLimitSeconds) {
+                return null;
+            }
+            if (seed.backEdge >= 0) {
+                Collection<State> states = bestStatesAtEdge.get(seed.backEdge);
+                if (states.size() != 1 || !states.contains(seed)) return null;
+                splitSeeds++;
+            }
+        }
+        if (bestStatesAtEdge.size() != splitSeeds) return null;
+        DurationBuckets buckets = new DurationBuckets(timeLimitSeconds);
+        for (State seed : queue) buckets.add(seed);
+        return buckets;
+    }
+
+    private void search (
+            int distanceLimitMm, int tmpTimeLimitSeconds, int tmpLegTimeLimitSeconds, DurationBuckets buckets
+    ) {
         PrintStream debugPrintStream = null;
         if (DEBUG_OUTPUT) {
             File debugFile = new File(String.format("street-router-debug.csv"));
@@ -579,8 +647,9 @@ public class StreetRouter implements Cloneable {
         } else if (flagSearch != null) {
             routingVisitor = new VertexFlagVisitor(streetLayer, quantityToMinimize, flagSearch, flagSearchQuantity, profileRequest.getMinTimeSeconds(streetMode));
         }
-        while (!queue.isEmpty()) {
-            State s0 = queue.poll();
+        while (true) {
+            State s0 = buckets == null ? queue.poll() : buckets.poll();
+            if (s0 == null) break;
 
             if (DEBUG_OUTPUT) {
                 VertexStore.Vertex v = streetLayer.vertexStore.getCursor(s0.vertex);
@@ -637,13 +706,17 @@ public class StreetRouter implements Cloneable {
             edgeList.forEach(eidx -> {
                 edge.seek(eidx);
                 State s1 = edge.traverse(s0, streetMode, profileRequest, timeCalculator);
+                // EdgeStore advances even a zero-cost traversal by one second. Check the resulting key before
+                // cutoff filtering so signed overflow or an unexpected non-increasing cost cannot slip through.
+                if (buckets != null && s1 != null && s1.durationSeconds <= s0.durationSeconds) throw RETRY_WITH_HEAP;
                 if (s1 != null && s1.distance <= distanceLimitMm && s1.getDurationSeconds() < tmpTimeLimitSeconds
                         && s1.getLegDurationSeconds() < tmpLegTimeLimitSeconds) {
-                    if (!isDominated(s1)) {
+                    if (!isDominated(s1, buckets != null)) {
                         // Calculate the heuristic (which involves a square root) only when the state is retained.
                         s1.heuristic = calcHeuristic(s1);
                         bestStatesAtEdge.put(s1.backEdge, s1);
-                        queue.add(s1);
+                        if (buckets == null) queue.add(s1);
+                        else buckets.add(s1);
                     }
                 }
                 return true; // Iteration over the edge list should continue.
@@ -652,8 +725,6 @@ public class StreetRouter implements Cloneable {
         if (DEBUG_OUTPUT) {
             debugPrintStream.close();
         }
-        long routingTimeMsec = System.currentTimeMillis() - startTime;
-        LOG.debug("Routing took {} msec", routingTimeMsec);
     }
 
     /**
@@ -661,12 +732,24 @@ public class StreetRouter implements Cloneable {
      * same edge. Side effect: Boot out any existing states that are dominated by the new one.
      */
     private boolean isDominated(State newState) {
+        return isDominated(newState, false);
+    }
+
+    private boolean isDominated(State newState, boolean bucketSearch) {
         // States in turn restrictions are incomparable (don't dominate and aren't dominated by other states)
         // If the new state is not in a turn restriction, check whether it dominates any existing states and remove them.
         // Multimap returns empty list for missing keys.
         for (Iterator<State> it = bestStatesAtEdge.get(newState.backEdge).iterator(); it.hasNext(); ) {
             State existingState = it.next();
             if (dominates(existingState, newState)) {
+                // For the same active restriction, the old guard keeps the first arrival regardless of its cost.
+                // Parents at the same second can be expanded in a different order than in PriorityQueue. Strict
+                // time increments ensure both parents are processed before either of their children can expand.
+                if (bucketSearch && newState.turnRestrictions != null && existingState.backState != null &&
+                        existingState.durationSeconds != newState.durationSeconds &&
+                        existingState.backState.durationSeconds == newState.backState.durationSeconds) {
+                    throw RETRY_WITH_HEAP;
+                }
                 // If any existing state dominates the new one, bail out early and declare the new state dominated.
                 // We want to check if the existing state dominates the new one before the other way around because
                 // when states are equal, the existing one should win (and the special case for turn restrictions).
@@ -676,6 +759,46 @@ public class StreetRouter implements Cloneable {
             }
         }
         return false; // Nothing existing has dominated this new state: it's non-dominated.
+    }
+
+    private static final RetryWithHeap RETRY_WITH_HEAP = new RetryWithHeap();
+
+    private static final class RetryWithHeap extends RuntimeException {
+        private RetryWithHeap () {
+            super(null, null, false, false);
+        }
+    }
+
+    /** One sparse FIFO bucket per eligible second; generated keys strictly increase from their parent key. */
+    static final class DurationBuckets {
+        private final ArrayDeque<State>[] statesBySecond;
+        private int nextSecond;
+        private int size;
+
+        @SuppressWarnings("unchecked")
+        DurationBuckets (int limitSeconds) {
+            statesBySecond = (ArrayDeque<State>[]) new ArrayDeque<?>[limitSeconds];
+            nextSecond = limitSeconds;
+        }
+
+        void add (State state) {
+            int seconds = state.durationSeconds;
+            ArrayDeque<State> states = statesBySecond[seconds];
+            if (states == null) {
+                states = new ArrayDeque<>(4);
+                statesBySecond[seconds] = states;
+            }
+            states.addLast(state);
+            nextSecond = Math.min(nextSecond, seconds);
+            size++;
+        }
+
+        State poll () {
+            if (size == 0) return null;
+            while (statesBySecond[nextSecond] == null || statesBySecond[nextSecond].isEmpty()) nextSecond++;
+            size--;
+            return statesBySecond[nextSecond].removeFirst();
+        }
     }
 
     /**
@@ -1528,7 +1651,9 @@ public class StreetRouter implements Cloneable {
     public StreetRouter shallowCopyForRouting () {
         try {
             StreetRouter copy = (StreetRouter) super.clone();
+            // The comparator closes over this router's objective, which can differ from the copy's.
             copy.queue = new PriorityQueue<>(stateComparator);
+            copy.routingCopy = true;
             copy.bestStatesAtEdge = new TIntObjectHashMultimap<>();
             // TODO verify whether we need to initialize or protectively copy any other fields.
             return copy;
