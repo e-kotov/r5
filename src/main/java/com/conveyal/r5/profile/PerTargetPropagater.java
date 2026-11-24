@@ -343,6 +343,17 @@ public class PerTargetPropagater {
                 travelTimesToStop[stop][iteration] = travelTimesToStopsForIteration[iteration][stop];
             }
         }
+        // A stop that cannot be reached within the cap on any iteration cannot improve any target.
+        // Mark it once per origin, before visiting the egress links of every target.
+        for (int stop = 0; stop < nStops; stop++) {
+            int iteration = 0;
+            while (iteration < nIterations && travelTimesToStop[stop][iteration] >= maxTravelTimeSeconds) {
+                iteration++;
+            }
+            if (iteration == nIterations) {
+                travelTimesToStop[stop] = null;
+            }
+        }
     }
 
     /**
@@ -391,6 +402,10 @@ public class PerTargetPropagater {
         if (pointToStopLinkageCostTable != null) {
             // Propagate all iterations from each relevant alighting stop out to this target.
             pointToStopLinkageCostTable.forEachEntry((stop, linkageCost) -> {
+                int[] timesToStop = travelTimesToStop[stop];
+                if (timesToStop == null) {
+                    return true;
+                }
                 int secondsFromStopToTarget;
                 if (unit == StreetRouter.State.RoutingVariable.DISTANCE_MILLIMETERS) {
                     secondsFromStopToTarget = linkageCost / speedMillimetersPerSecond;
@@ -420,7 +435,7 @@ public class PerTargetPropagater {
                     for (int iteration = 0; iteration < nIterations; iteration++) {
                         // The travel time (in seconds) needed to reach this stop. Note this is indeed a duration, as
                         // calculated in the Raptor route() method.
-                        int timeToReachStop = travelTimesToStop[stop][iteration];
+                        int timeToReachStop = timesToStop[iteration];
                         if (timeToReachStop >= maxTravelTimeSeconds || timeToReachStop >= perIterationTravelTimes[iteration]) {
                             // Skip propagation if the travel time to reach this stop is longer than the maximum
                             // travel time, or the travel time all the way to this target (via another stop).
