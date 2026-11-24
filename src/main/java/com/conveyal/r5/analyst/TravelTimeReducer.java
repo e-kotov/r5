@@ -7,6 +7,7 @@ import com.conveyal.r5.analyst.cluster.RegionalTask;
 import com.conveyal.r5.analyst.cluster.TravelTimeResult;
 import com.conveyal.r5.analyst.cluster.TravelTimeSurfaceTask;
 import com.conveyal.r5.analyst.decay.DecayFunction;
+import com.conveyal.r5.analyst.decay.StepDecayFunction;
 import com.conveyal.r5.profile.FastRaptorWorker;
 import com.conveyal.r5.transit.TransportNetwork;
 import com.conveyal.r5.transit.path.PatternSequence;
@@ -79,6 +80,12 @@ public class TravelTimeReducer {
 
     /** Provides a weighting factor for opportunities at a given travel time. */
     private final DecayFunction decayFunction;
+
+    /** First strictly greater cutoff for each whole minute below the largest cutoff. */
+    private final byte[] firstCutoffByMinute;
+
+    /** Reused per-target counts of iterations qualifying for each cutoff. */
+    private final int[] iterationsBelowCutoffs;
 
     /**
      * Reduce travel time values to requested summary outputs for each origin. The type of output (a single
@@ -166,6 +173,22 @@ public class TravelTimeReducer {
             }
         }
 
+        if (nPercentiles > 0 && calculateAccessibility && !calculateTravelTimes
+                && pathResult == null && temporalDensityResult == null
+                && decayFunction.getClass() == StepDecayFunction.class) {
+            int maxMinutes = task.cutoffsMinutes[nCutoffs - 1];
+            firstCutoffByMinute = new byte[maxMinutes];
+            for (int minute = 0, cutoff = 0; minute < maxMinutes; minute++) {
+                while (minute >= task.cutoffsMinutes[cutoff]) {
+                    cutoff++;
+                }
+                firstCutoffByMinute[minute] = (byte) cutoff;
+            }
+            iterationsBelowCutoffs = new int[nCutoffs];
+        } else {
+            firstCutoffByMinute = null;
+            iterationsBelowCutoffs = null;
+        }
     }
 
 
@@ -200,16 +223,20 @@ public class TravelTimeReducer {
 
     /**
      * Given a list of travel times of the expected length, extract the requested percentiles, then record those values
-     * at the specified target. WARNING: this method destructively sorts the supplied times travel in place.
-     * Their positions in the array will no longer correspond to the raptor iterations that produced them.
+     * at the specified target. The supplied travel times may be sorted in place.
+     * TAUI tasks use that sorted array when selecting paths.
      *
-     * @param timesSeconds which will be destructively sorted in place to extract percentiles.
+     * @param timesSeconds travel times, ordered by iteration on entry
      */
     public void extractTravelTimePercentilesAndRecord (int target, int[] timesSeconds) {
         checkArgument(timesSeconds.length == timesPerDestination,
             "Number of times supplied must match the number of iterations in this search.");
         for (int i : timesSeconds) {
             checkArgument(i >= 0, "Travel times must be positive.");
+        }
+        if (firstCutoffByMinute != null) {
+            recordStepAccessibility(target, timesSeconds);
+            return;
         }
         if (travelTimeResult != null) {
             travelTimeResult.recordHistogramIfEnabled(target, timesSeconds);
@@ -224,6 +251,35 @@ public class TravelTimeReducer {
             percentileTravelTimesSeconds[p] = timesSeconds[percentileIndexes[p]];
         }
         recordTravelTimePercentilesForTarget(target, percentileTravelTimesSeconds);
+    }
+
+    /** The percentile at index p is below the cutoff exactly when more than p iterations are below it. */
+    private void recordStepAccessibility (int target, int[] timesSeconds) {
+        Arrays.fill(iterationsBelowCutoffs, 0);
+        final int lastCutoffSeconds = cutoffsSeconds[nCutoffs - 1];
+        for (int seconds : timesSeconds) {
+            if (seconds < lastCutoffSeconds) {
+                int minute = seconds / FastRaptorWorker.SECONDS_PER_MINUTE;
+                iterationsBelowCutoffs[firstCutoffByMinute[minute]]++;
+            }
+        }
+        for (int c = 1; c < nCutoffs; c++) {
+            iterationsBelowCutoffs[c] += iterationsBelowCutoffs[c - 1];
+        }
+        if (iterationsBelowCutoffs[nCutoffs - 1] <= percentileIndexes[0]) {
+            return;
+        }
+        for (int d = 0; d < destinationPointSets.length; d++) {
+            double opportunities = destinationPointSets[d].getOpportunityCount(target);
+            if (!(opportunities > 0)) {
+                continue;
+            }
+            for (int p = 0; p < nPercentiles && percentileIndexes[p] < iterationsBelowCutoffs[nCutoffs - 1]; p++) {
+                for (int c = nCutoffs - 1; c >= 0 && percentileIndexes[p] < iterationsBelowCutoffs[c]; c--) {
+                    accessibilityResult.incrementAccessibility(d, p, c, opportunities);
+                }
+            }
+        }
     }
 
     /**
