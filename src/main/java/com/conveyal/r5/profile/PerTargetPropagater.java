@@ -228,6 +228,19 @@ public class PerTargetPropagater {
 
         timer.fullPropagation.start();
 
+        // Requests recording only step-decay accessibility need only the number of iterations below each cutoff.
+        int[] stepCutoffsSeconds = (savePaths == SavePaths.NONE && !oneToOne && pathWriter == null)
+                ? travelTimeReducer.stepAccessibilityCutoffsSeconds() : null;
+        if (stepCutoffsSeconds != null
+                && StepCutoffMaskPropagation.supports(nIterations, nTargets, stepCutoffsSeconds.length)) {
+            propagateStepAccessibility(stepCutoffsSeconds);
+            timer.fullPropagation.stop();
+            timer.log();
+            targets = null; // Prevent later reuse of this propagator instance.
+            return travelTimeReducer.finish();
+        }
+        StepCutoffMaskPropagation.countFallback();
+
         // perIterationTravelTimes and perIterationDetails are reused when processing each target.
         perIterationTravelTimes = new int[nIterations];
 
@@ -315,6 +328,42 @@ public class PerTargetPropagater {
         }
         targets = null; // Prevent later reuse of this propagator instance.
         return travelTimeReducer.finish();
+    }
+
+    /**
+     * Find, for every target and cutoff, how many iterations reach the target in strictly less than the cutoff, using
+     * the same egress legs, limits and maximum travel time as propagateTransit, and pass these counts to the reducer.
+     */
+    private void propagateStepAccessibility (int[] cutoffsSeconds) {
+        StepCutoffMaskPropagation.checkIterations(nIterations, travelTimeReducer.getTimesPerDestination());
+        timer.propagation.start();
+        StepCutoffMaskPropagation masks =
+                new StepCutoffMaskPropagation(nIterations, nTargets, cutoffsSeconds, maxTravelTimeSeconds);
+        for (LinkedPointSet linkedPointSet : linkedTargets) {
+            EgressCostTable egressCostTable = linkedPointSet.getEgressCostTable();
+            masks.addTransit(
+                    travelTimesToStop,
+                    StepCutoffMaskPropagation.stopMajor(egressCostTable, nStops, nTargets),
+                    egressCostTable.linkageCostUnit,
+                    (int) (request.getSpeedForMode(linkedPointSet.streetMode) * MM_PER_METER),
+                    request.getMaxTimeSeconds(linkedPointSet.streetMode),
+                    egressCostTable.egressStopDelaysSeconds
+            );
+        }
+        timer.propagation.stop();
+        timer.reducer.start();
+        int[] iterationsBelowCutoffs = new int[cutoffsSeconds.length];
+        for (int targetIdx = 0; targetIdx < nTargets; targetIdx++) {
+            masks.countAndClear(targetIdx, nonTransitTravelTimesToTargets[targetIdx], iterationsBelowCutoffs);
+            travelTimeReducer.recordStepAccessibilityCounts(targetIdx, iterationsBelowCutoffs);
+        }
+        masks.finish();
+        timer.reducer.stop();
+    }
+
+    /** Counters for the step-decay mask propagation, for checking which propagation path ran. */
+    public static String stepCutoffMaskCounters () {
+        return StepCutoffMaskPropagation.counters();
     }
 
     /**

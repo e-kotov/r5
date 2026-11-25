@@ -7,6 +7,7 @@ import com.conveyal.r5.analyst.cluster.RegionalTask;
 import com.conveyal.r5.analyst.cluster.TravelTimeResult;
 import com.conveyal.r5.analyst.cluster.TravelTimeSurfaceTask;
 import com.conveyal.r5.analyst.decay.DecayFunction;
+import com.conveyal.r5.analyst.decay.StepDecayFunction;
 import com.conveyal.r5.profile.FastRaptorWorker;
 import com.conveyal.r5.transit.TransportNetwork;
 import com.conveyal.r5.transit.path.PatternSequence;
@@ -79,6 +80,12 @@ public class TravelTimeReducer {
 
     /** Provides a weighting factor for opportunities at a given travel time. */
     private final DecayFunction decayFunction;
+
+    /**
+     * True when this reducer records nothing but step-decay accessibility. Each percentile then only needs to be
+     * compared against each cutoff, which needs only the number of iterations below that cutoff.
+     */
+    private final boolean stepAccessibilityOnly;
 
     /**
      * Reduce travel time values to requested summary outputs for each origin. The type of output (a single
@@ -165,7 +172,22 @@ public class TravelTimeReducer {
                 this.zeroPointsForCutoffs[c] = decayFunction.reachesZeroAt(cutoffSeconds);
             }
         }
+        stepAccessibilityOnly = calculateAccessibility && !calculateTravelTimes && pathResult == null
+                && temporalDensityResult == null && nPercentiles > 0
+                && decayFunction.getClass() == StepDecayFunction.class;
+    }
 
+    /**
+     * If this reducer records only step-decay accessibility, return the cutoffs in seconds, so the caller may supply
+     * per-cutoff counts to recordStepAccessibilityCounts instead of per-iteration travel times. Otherwise null.
+     */
+    public int[] stepAccessibilityCutoffsSeconds () {
+        return stepAccessibilityOnly ? cutoffsSeconds.clone() : null;
+    }
+
+    /** The number of travel times (iterations) expected at each destination. */
+    public int getTimesPerDestination () {
+        return timesPerDestination;
     }
 
 
@@ -224,6 +246,35 @@ public class TravelTimeReducer {
             percentileTravelTimesSeconds[p] = timesSeconds[percentileIndexes[p]];
         }
         recordTravelTimePercentilesForTarget(target, percentileTravelTimesSeconds);
+    }
+
+    /**
+     * Record step-decay accessibility at one target from the number of iterations whose travel time is strictly
+     * below each cutoff. This yields exactly what extractTravelTimePercentilesAndRecord yields from those travel
+     * times: the time at sorted index p is below a cutoff exactly when more than p of the times are below it.
+     * Opportunities are added in the same order and with the same unit weight.
+     */
+    public void recordStepAccessibilityCounts (int target, int[] iterationsBelowCutoffs) {
+        checkState(stepAccessibilityOnly, "Counts can only be recorded for step-decay accessibility.");
+        checkArgument(iterationsBelowCutoffs.length == nCutoffs, "Must supply one count per cutoff.");
+        if (iterationsBelowCutoffs[nCutoffs - 1] <= percentileIndexes[0]) {
+            return;
+        }
+        for (int d = 0; d < destinationPointSets.length; d++) {
+            final double opportunityCountAtTarget = destinationPointSets[d].getOpportunityCount(target);
+            if (!(opportunityCountAtTarget > 0)) {
+                continue;
+            }
+            for (int p = 0; p < nPercentiles; p++) {
+                for (int c = nCutoffs - 1; c >= 0; c--) {
+                    if (iterationsBelowCutoffs[c] <= percentileIndexes[p]) {
+                        break;
+                    }
+                    // The step function weight is exactly one below the cutoff.
+                    accessibilityResult.incrementAccessibility(d, p, c, opportunityCountAtTarget);
+                }
+            }
+        }
     }
 
     /**
