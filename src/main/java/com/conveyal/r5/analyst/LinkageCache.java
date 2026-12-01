@@ -168,6 +168,11 @@ public class LinkageCache {
             if (value == null) {
                 value = linkageCache.get(key);
             }
+            // A freeform key can match a different instance with identical fixed coordinates (see Key). Return a view
+            // carrying the caller's own instance; the cache keeps only the linkage built for the first instance.
+            if (value.pointSet != pointSet && pointSet instanceof FreeFormPointSet) {
+                return value.forEquivalentPointSet(pointSet);
+            }
             return value;
         } catch (ExecutionException e) {
             throw new RuntimeException("Failed to link PointSet to StreetLayer for StreetMode.", e);
@@ -175,7 +180,12 @@ public class LinkageCache {
     }
 
     /**
-     * Combines the attributes that uniquely identify a linkage.
+     * Combines the attributes that uniquely identify a linkage. Point sets are compared by identity, except that two
+     * freeform point sets with fixed, bitwise identical coordinates in the same order are the same linkage input. This
+     * lets repeated requests that rebuild an identical destination set from the same data reuse one linkage and its
+     * egress cost tables. Street layer (hence network and scenario) and street mode remain part of the key, so a change
+     * to any of them or to any coordinate, the point order or the point count is a different key. No field is added,
+     * so serialized keys keep their shape.
      */
     private static class Key implements Serializable {
         PointSet pointSet;
@@ -193,14 +203,29 @@ public class LinkageCache {
             if (this == o) return true;
             if (o == null || getClass() != o.getClass()) return false;
             Key key = (Key) o;
-            return Objects.equals(pointSet, key.pointSet)
+            return samePointSet(pointSet, key.pointSet)
                     && Objects.equals(streetLayer, key.streetLayer)
                     && streetMode == key.streetMode;
         }
 
         @Override
         public int hashCode () {
-            return Objects.hash(pointSet, streetLayer, streetMode);
+            return Objects.hash(pointSetHash(pointSet), streetLayer, streetMode);
+        }
+
+        private static boolean samePointSet (PointSet a, PointSet b) {
+            if (a == b) return true;
+            if (a instanceof FreeFormPointSet && b instanceof FreeFormPointSet) {
+                return ((FreeFormPointSet) a).sameFixedCoordinates((FreeFormPointSet) b);
+            }
+            return Objects.equals(a, b);
+        }
+
+        private static int pointSetHash (PointSet pointSet) {
+            if (pointSet instanceof FreeFormPointSet && ((FreeFormPointSet) pointSet).hasFixedCoordinates()) {
+                return ((FreeFormPointSet) pointSet).coordinateHash();
+            }
+            return Objects.hashCode(pointSet);
         }
 
         @Override

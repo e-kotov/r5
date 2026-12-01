@@ -121,6 +121,14 @@ public class LinkedPointSet implements Serializable {
     private EgressCostTable egressCostTable;
 
     /**
+     * Non-null when this object is a view of an existing linkage for an equivalent point set (same coordinates in the
+     * same order, but a different instance). The view shares that linkage's immutable arrays and delegates its egress
+     * cost table, so the table is built at most once and only when needed. Transient, so the serialized shape is
+     * unchanged; the cache never retains views.
+     */
+    private final transient LinkedPointSet sharedLinkage;
+
+    /**
      * A LinkedPointSet is a PointSet that has been pre-connected to a StreetLayer in a non-destructive, reversible way.
      * These objects are long-lived and not extremely numerous, so we keep references to the objects it was built from.
      * Besides they are useful for later processing of LinkedPointSets. However once we start evicting
@@ -142,6 +150,7 @@ public class LinkedPointSet implements Serializable {
         this.streetMode = streetMode;
         this.baseLinkage = baseLinkage;
         this.cropped = false; // This allows calling the correct cost table builder function later, see Javadoc on field.
+        this.sharedLinkage = null;
 
         final int nPoints = pointSet.featureCount();
 
@@ -190,6 +199,37 @@ public class LinkedPointSet implements Serializable {
     }
 
     /**
+     * View of an existing linkage for a different point set instance with the same coordinates in the same order. Every
+     * linkage array is shared rather than copied; none is written after construction.
+     */
+    private LinkedPointSet (LinkedPointSet source, PointSet equivalentPointSet) {
+        this.pointSet = equivalentPointSet;
+        this.streetLayer = source.streetLayer;
+        this.streetMode = source.streetMode;
+        this.baseLinkage = source.baseLinkage;
+        this.cropped = source.cropped;
+        this.edges = source.edges;
+        this.distancesToEdge_mm = source.distancesToEdge_mm;
+        this.distances0_mm = source.distances0_mm;
+        this.distances1_mm = source.distances1_mm;
+        this.sharedLinkage = (source.sharedLinkage != null) ? source.sharedLinkage : source;
+    }
+
+    /**
+     * Return this linkage if it is for exactly the supplied instance, otherwise a view of it carrying the supplied
+     * instance. Callers rely on {@code linkage.pointSet} being their own object, for example when merging
+     * {@link PointSetTimes}. The caller must have established that the coordinates are identical and in the same
+     * order, as LinkageCache does for freeform point sets whose coordinates are fixed.
+     */
+    public LinkedPointSet forEquivalentPointSet (PointSet equivalentPointSet) {
+        if (equivalentPointSet == pointSet) return this;
+        if (equivalentPointSet.featureCount() != edges.length) {
+            throw new IllegalArgumentException("An equivalent point set must have the same number of points.");
+        }
+        return new LinkedPointSet(this, equivalentPointSet);
+    }
+
+    /**
      * Construct a new LinkedPointSet for a grid that falls entirely within an existing gridded LinkedPointSet.
      * FIXME in fact this does not require the subgrid to fall entirely within the existing grid.
      *       Change Javadoc to reflect actual behaviour.
@@ -219,6 +259,7 @@ public class LinkedPointSet implements Serializable {
         this.streetMode = sourceLinkage.streetMode;
         this.baseLinkage = sourceLinkage;
         this.cropped = true; // This allows calling the correct cost table builder function later, see Javadoc on field.
+        this.sharedLinkage = null;
 
         int nCells = subGrid.extents.width * subGrid.extents.height;
         edges = new int[nCells];
@@ -268,6 +309,10 @@ public class LinkedPointSet implements Serializable {
      * factory class could depend on only a progressListener and the current LinkedPointSet.
      */
     public synchronized EgressCostTable getEgressCostTable (ProgressListener progressListener) {
+        if (sharedLinkage != null) {
+            // Never build a second table for a view: the shared linkage builds it once, under its own lock.
+            return sharedLinkage.getEgressCostTable(progressListener);
+        }
         if (this.egressCostTable == null) {
             if (this.cropped) {
                 // This LinkedPointSet was simply cropped out of a larger existing one.
