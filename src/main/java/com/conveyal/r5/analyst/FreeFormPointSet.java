@@ -56,7 +56,8 @@ public class FreeFormPointSet extends PointSet {
                     index.insert(new Envelope(lon, lon, lat, lat), i);
                 }
             }
-            index.build();
+            // JTS computes bounds lazily. Finish that mutation under this lock before concurrent queries.
+            index.getRoot().getBounds();
             pointIndex = index;
         }
         return pointIndex;
