@@ -43,6 +43,18 @@ public class FreeFormPointSet extends PointSet {
     /** The number of opportunities located at each point. */
     private final double[] counts;
 
+    /**
+     * True only when the constructor that returned this instance wrote every coordinate, so the coordinates can never
+     * change afterwards. Linkage caches may then treat another such point set with bitwise identical coordinates in
+     * the same order as interchangeable: street linkages and egress cost tables depend on nothing else. The CSV
+     * factory fills coordinates after construction, so its point sets keep identity semantics. Transient, so the
+     * serialized shape is unchanged; a deserialized instance falls back to identity.
+     */
+    private final transient boolean coordinatesFixed;
+
+    /** Hash of the fixed coordinates in order, consistent with {@link #sameFixedCoordinates}. Zero when not fixed. */
+    private final transient int coordinateHash;
+
     /** Constructed on first envelope query, after all coordinates have been populated. */
     private transient STRtree pointIndex;
 
@@ -159,6 +171,28 @@ public class FreeFormPointSet extends PointSet {
         lats = new double[capacity];
         lons = new double[capacity];
         counts = new double[capacity];
+        coordinatesFixed = false;
+        coordinateHash = 0;
+    }
+
+    /** Whether linkage caches may match this point set by coordinate content rather than identity. */
+    boolean hasFixedCoordinates () {
+        return coordinatesFixed;
+    }
+
+    int coordinateHash () {
+        return coordinateHash;
+    }
+
+    /**
+     * Whether both point sets have fixed coordinates with the same number of points and bitwise identical latitude and
+     * longitude in the same order. Identifiers and opportunity counts are deliberately not compared: callers read
+     * those from their own instance, and linkages and egress cost tables do not depend on them.
+     */
+    boolean sameFixedCoordinates (FreeFormPointSet other) {
+        if (other == this) return true;
+        return other != null && coordinatesFixed && other.coordinatesFixed && coordinateHash == other.coordinateHash
+                && Arrays.equals(lats, other.lats) && Arrays.equals(lons, other.lons);
     }
 
     @Override
@@ -230,6 +264,9 @@ public class FreeFormPointSet extends PointSet {
             counts[i] = data.readDouble();
         }
         data.close();
+        // Every array is complete and no method writes to it after this point.
+        coordinateHash = 31 * Arrays.hashCode(lats) + Arrays.hashCode(lons);
+        coordinatesFixed = true;
     }
 
     @Override
