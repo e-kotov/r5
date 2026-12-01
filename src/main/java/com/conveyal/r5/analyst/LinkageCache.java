@@ -113,12 +113,17 @@ public class LinkageCache {
                     key.streetLayer.baseStreetLayer,
                     key.streetMode
                 );
-                // LinkageCache.this accesses the instance of the outer class.
-                baseLinkage = LinkageCache.this.getLinkage(
-                    key.pointSet,
-                    key.streetLayer.baseStreetLayer,
-                    key.streetMode
-                );
+                Key baseKey = new Key(key.pointSet, key.streetLayer.baseStreetLayer, key.streetMode);
+                if (key.pointSet instanceof FreeFormPointSet && ((FreeFormPointSet) key.pointSet).hasFixedCoordinates()) {
+                    // A coordinate-keyed freeform set would find the base linkage cached for another, equal instance.
+                    // Requests on the base network transpose that linkage's egress table for propagation, after which
+                    // it can no longer seed a scenario table, possibly while this one is being built. As with a new
+                    // instance before coordinate keys, build a base linkage of this instance's own, outside the cache.
+                    baseLinkage = load(baseKey);
+                } else {
+                    // LinkageCache.this accesses the instance of the outer class.
+                    baseLinkage = LinkageCache.this.getLinkage(baseKey.pointSet, baseKey.streetLayer, baseKey.streetMode);
+                }
             }
 
             // Build a new linkage from this PointSet to the supplied StreetNetwork,
