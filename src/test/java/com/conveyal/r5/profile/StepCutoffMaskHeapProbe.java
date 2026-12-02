@@ -20,15 +20,13 @@ import java.util.HexFormat;
 /// step-decay accessibility to a WIDTH x HEIGHT grid of targets over N iterations and six cutoffs through
 /// PerTargetPropagater.propagate(), then prints the path counters and a hash of the accessibility values.
 /// There are no egress modes, so only the non-transit times reach the targets. Uses only API that predates the
-/// memory admission of the mask path. Usage: WIDTH HEIGHT N [BALLAST_MIB]. BALLAST_MIB mebibytes of 256 KiB arrays are
-/// kept live throughout, standing for the other data a worker's heap holds.
+/// memory admission of the mask path. Usage: WIDTH HEIGHT N [LEAVE_UNUSED_MIB]. With LEAVE_UNUSED_MIB, after the inputs
+/// are built, 16 KiB arrays standing for the other data a worker's heap holds are kept live until only that much of
+/// the maximum heap is left unused; BALLAST_OK is printed once they are in place.
 public class StepCutoffMaskHeapProbe {
 
     public static void main (String[] args) throws Exception {
         int width = Integer.parseInt(args[0]), height = Integer.parseInt(args[1]), n = Integer.parseInt(args[2]);
-        int ballastMib = args.length > 3 ? Integer.parseInt(args[3]) : 0;
-        byte[][] ballast = new byte[ballastMib * 4][];
-        for (int i = 0; i < ballast.length; i++) ballast[i] = new byte[256 * 1024];
         int nTargets = width * height;
         WebMercatorExtents extents = new WebMercatorExtents(0, 0, width, height, WebMercatorExtents.DEFAULT_ZOOM);
         Grid opportunities = new Grid(extents);
@@ -61,6 +59,17 @@ public class StepCutoffMaskHeapProbe {
         PerTargetPropagater propagater = new PerTargetPropagater(new WebMercatorGridPointSet(extents), null,
                 EnumSet.noneOf(StreetMode.class), task, timesToStopsForIteration, nonTransit);
         propagater.travelTimeReducer = new TravelTimeReducer(task, network);
+        byte[][] ballast = new byte[0][];
+        int leaveUnusedMib = args.length > 3 ? Integer.parseInt(args[3]) : 0;
+        if (leaveUnusedMib > 0) {
+            Runtime runtime = Runtime.getRuntime();
+            System.gc();
+            long fill = runtime.maxMemory() - (runtime.totalMemory() - runtime.freeMemory()) - leaveUnusedMib * 1048576L;
+            ballast = new byte[(int) Math.max(0, fill / (16 * 1024))][];
+            for (int i = 0; i < ballast.length; i++) ballast[i] = new byte[16 * 1024];
+            System.out.println("BALLAST_OK arrays=" + ballast.length + " unused="
+                    + (runtime.maxMemory() - (runtime.totalMemory() - runtime.freeMemory())));
+        }
         OneOriginResult result = propagater.propagate();
 
         var field = result.accessibility.getClass().getDeclaredField("cumulativeOpportunities");

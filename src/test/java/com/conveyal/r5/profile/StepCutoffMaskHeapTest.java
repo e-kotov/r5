@@ -35,14 +35,14 @@ public class StepCutoffMaskHeapTest {
         return probe(maxHeap, width, height, n, 0);
     }
 
-    private static Run probe (String maxHeap, int width, int height, int n, int ballastMib) throws Exception {
+    private static Run probe (String maxHeap, int width, int height, int n, int leaveUnusedMib) throws Exception {
         String java = System.getProperty("java.home") + File.separator + "bin" + File.separator + "java";
         Path log = Files.createTempFile("step-cutoff-mask-heap", ".log");
         try {
             Process process = new ProcessBuilder(List.of(java, "-Xmx" + maxHeap, "-cp",
                     System.getProperty("java.class.path"), StepCutoffMaskHeapProbe.class.getName(),
                     Integer.toString(width), Integer.toString(height), Integer.toString(n),
-                    Integer.toString(ballastMib)))
+                    Integer.toString(leaveUnusedMib)))
                     .redirectErrorStream(true).redirectOutput(log.toFile()).start();
             if (!process.waitFor(10, TimeUnit.MINUTES)) {
                 process.destroyForcibly();
@@ -52,6 +52,7 @@ public class StepCutoffMaskHeapTest {
             // Keep the probe's own report in the test output; R5 logging lines are dropped.
             for (String l : output.split("\n")) {
                 if (l.startsWith("ACCESSIBILITY") || l.startsWith("COUNTERS") || l.startsWith("MAX_HEAP")
+                        || l.startsWith("BALLAST_OK") || l.startsWith("\tat ")
                         || l.contains("OutOfMemoryError") || l.contains("Exception")) {
                     System.out.println("probe -Xmx" + maxHeap + " " + width + "x" + height + " n=" + n + ": " + l);
                 }
@@ -82,17 +83,18 @@ public class StepCutoffMaskHeapTest {
                 "The fallback and mask paths gave different accessibility.");
     }
 
-    /// Masks of 28,032,000 bytes stay within a quarter of a 128 MiB heap, but 100 MiB of other live data leave too
-    /// little heap unused for them. Only the free-heap check can deny this case. Propagation must complete through
-    /// the fallback with the accessibility of the mask path in a larger heap.
+    /// Masks of 30,912,000 bytes stay within a quarter of a 128 MiB heap, but other live data leave only 16 MiB of it
+    /// unused. Only the free-heap check can deny this case. Propagation must complete through the fallback with the
+    /// accessibility of the mask path in a larger heap.
     @Test
     public void liveDataLeavingTooLittleHeapDeniesMasksWithinShare () throws Exception {
-        Run crowded = probe("128m", 400, 365, 240, 100);
-        assertEquals(0, crowded.exit(), "Probe in 128 MiB with 100 MiB live failed:\n" + tail(crowded.output()));
+        Run crowded = probe("128m", 460, 350, 240, 16);
+        assertTrue(crowded.line("BALLAST_OK") != null, "The live data did not fit:\n" + tail(crowded.output()));
+        assertEquals(0, crowded.exit(), "Probe in 128 MiB with 16 MiB unused failed:\n" + tail(crowded.output()));
         assertEquals(1, crowded.counter("memoryDenied"), crowded.line("COUNTERS "));
         assertEquals(1, crowded.counter("fallbackPropagations"), crowded.line("COUNTERS "));
 
-        Run roomy = probe("1g", 400, 365, 240);
+        Run roomy = probe("1g", 460, 350, 240);
         assertEquals(0, roomy.exit(), "Probe in 1 GiB failed:\n" + tail(roomy.output()));
         assertEquals(1, roomy.counter("maskOrigins"), roomy.line("COUNTERS "));
         assertEquals(roomy.line("ACCESSIBILITY "), crowded.line("ACCESSIBILITY "),
