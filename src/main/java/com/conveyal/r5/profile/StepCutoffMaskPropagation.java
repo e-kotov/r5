@@ -223,6 +223,9 @@ public final class StepCutoffMaskPropagation {
             final int bound = maxLimit - (minEgress + delay);
             if (bound <= 0) continue;
             final int[] times = travelTimesToStop[stop];
+            // A stop that is not reached within the maximum travel time on any iteration may be given as a null row.
+            // No iteration can reach a target through it.
+            if (times == null) continue;
             int m = 0;
             for (int i = 0; i < nIterations; i++) {
                 int t = times[i];
