@@ -4,8 +4,12 @@ import com.conveyal.r5.streets.EgressCostTable;
 import com.conveyal.r5.streets.StreetRouter;
 import gnu.trove.map.TIntIntMap;
 
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.WeakHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.IntFunction;
@@ -28,6 +32,12 @@ import static com.google.common.base.Preconditions.checkState;
  * popcount of each mask is all the reducer needs.
  *
  * Instances are used by one thread for one origin. The large buffers are reused per thread.
+ *
+ * Memory: the propagator obtains instances through {@link #admit}, which allocates any buffer growth and any missing
+ * stop-major table only when both fit (see there); otherwise the caller falls back to the per-iteration propagation,
+ * which gives the same results. A thread's buffers grow to the largest size admitted on that thread and are retained
+ * for the thread's lifetime, counted against the budget while the thread is alive. Stop-major tables are retained as
+ * long as their point-major cost table, which is held alongside them.
  */
 public final class StepCutoffMaskPropagation {
 
@@ -37,9 +47,26 @@ public final class StepCutoffMaskPropagation {
     private static final AtomicLong stopMajorBuilds = new AtomicLong();
     private static final AtomicLong stopsSorted = new AtomicLong();
     private static final AtomicLong egressLinksVisited = new AtomicLong();
+    private static final AtomicLong memoryDenied = new AtomicLong();
 
-    /** Stop-major egress tables derived from transposed (point-major) cost tables, built once per table. */
-    private static final Map<EgressCostTable, StopMajorEgress> STOP_MAJOR = new WeakHashMap<>();
+    /**
+     * Stop-major egress tables derived from transposed (point-major) cost tables, built once per table. The monitor
+     * of this map also guards every change to a thread's buffers and the admission decision, so that the bytes
+     * retained by all threads are counted consistently whatever the number of workers.
+     */
+    private static final Map<Object, StopMajorEgress> STOP_MAJOR = new WeakHashMap<>();
+
+    /** The buffers of every live thread that has used this class. An entry disappears with its thread. */
+    private static final Set<Scratch> LIVE_SCRATCH = Collections.newSetFromMap(new WeakHashMap<>());
+
+    /**
+     * Share of the maximum heap that may be retained by the mask path: the buffers of all threads and all cached
+     * stop-major tables together.
+     */
+    static final double RETAINED_HEAP_SHARE = 0.25;
+
+    /** For tests only: when non-negative, replaces the retained-byte budget derived from the maximum heap. */
+    static volatile long retainedBudgetOverrideBytes = -1;
 
     private static final ThreadLocal<Scratch> SCRATCH = ThreadLocal.withInitial(Scratch::new);
 
@@ -52,6 +79,15 @@ public final class StepCutoffMaskPropagation {
         final int[] firstLink;
         final int[] target;
         final int[] cost;
+
+        /** Bytes retained by a table with this many stops and links. */
+        static long bytes (int nStops, long nLinks) {
+            return 4L * (nStops + 1) + 8L * nLinks;
+        }
+
+        long bytes () {
+            return 4L * ((long) firstLink.length + target.length + cost.length);
+        }
 
         /**
          * @param costsForTarget for each target, the map from stop index to linkage cost, or null where none
@@ -105,6 +141,27 @@ public final class StepCutoffMaskPropagation {
         int[] sortedTimes = new int[0];
         long[] prefixes = new long[0];
         int[] rank = new int[0];
+
+        long bytes () {
+            return 8L * masks.length + 8L * keys.length + 4L * sortedTimes.length + 8L * prefixes.length
+                    + 4L * rank.length;
+        }
+    }
+
+    /** A successful admission: the propagation for one origin and the stop-major form of each egress table. */
+    public static final class Admission {
+        public final StepCutoffMaskPropagation masks;
+        private final StopMajorEgress[] egress;
+
+        private Admission (StepCutoffMaskPropagation masks, StopMajorEgress[] egress) {
+            this.masks = masks;
+            this.egress = egress;
+        }
+
+        /** The stop-major form of the i-th table passed to admit. */
+        public StopMajorEgress egress (int i) {
+            return egress[i];
+        }
     }
 
     private final int nIterations;
@@ -141,19 +198,163 @@ public final class StepCutoffMaskPropagation {
         }
         scratch = SCRATCH.get();
         int maskWords = nTargets * nCutoffs * nWords;
-        if (scratch.masks.length < maskWords) {
-            scratch.masks = new long[maskWords];
-        } else if (scratch.masksDirty) {
+        synchronized (STOP_MAJOR) {
+            LIVE_SCRATCH.add(scratch);
+            // After admit() these buffers are already large enough and nothing is allocated here. Direct callers
+            // (tests) allocate without the memory check.
+            if (scratch.masks.length < maskWords) {
+                scratch.masks = new long[maskWords];
+                scratch.masksDirty = false;
+            }
+            if (scratch.keys.length < nIterations) {
+                scratch.keys = new long[nIterations];
+                scratch.sortedTimes = new int[nIterations];
+                scratch.prefixes = new long[(nIterations + 1) * nWords];
+            }
+            if (scratch.rank.length < nCutoffs) scratch.rank = new int[nCutoffs];
+        }
+        if (scratch.masksDirty) {
             // An earlier origin on this thread did not finish, so its masks may not have been cleared.
             Arrays.fill(scratch.masks, 0L);
         }
         scratch.masksDirty = true;
-        if (scratch.keys.length < nIterations) {
-            scratch.keys = new long[nIterations];
-            scratch.sortedTimes = new int[nIterations];
-            scratch.prefixes = new long[(nIterations + 1) * nWords];
+    }
+
+    /**
+     * Admit the mask path for one origin on the calling thread, or return null when its arrays do not fit, in which
+     * case nothing has been allocated and the caller must use the per-iteration propagation instead.
+     *
+     * Admission counts, in bytes: the growth of this thread's buffers (masks of nTargets * cutoffs * words longs,
+     * sort keys, sorted times, prefix masks and ranks), each stop-major table that is not cached yet together with
+     * its build temporaries, the buffers retained by every live thread and every cached stop-major table. The point-major
+     * tables they are derived from are already allocated and so are part of the heap in use. It admits when the
+     * retained total after this call stays within {@link #RETAINED_HEAP_SHARE} of the maximum heap and the new
+     * allocations fit in the heap not currently in use. The check and the allocations happen under one lock, so
+     * concurrent workers cannot together exceed the share. A thread whose buffers and tables already suffice is
+     * admitted without any check, so the path does not depend on garbage collection timing in that case. The heap
+     * in use includes garbage not yet collected, so the second check is conservative, and neither check can
+     * exclude an OutOfMemoryError caused by allocations elsewhere in the process.
+     *
+     * @param tables the egress cost tables, in point-major (transposed) form, of the modes to propagate
+     */
+    public static Admission admit (
+            int nIterations, int nTargets, int[] cutoffsSeconds, int maxTravelTimeSeconds, int nStops,
+            List<EgressCostTable> tables
+    ) {
+        List<IntFunction<TIntIntMap>> costs = new ArrayList<>(tables.size());
+        for (EgressCostTable table : tables) costs.add(table::getCostTableForPoint);
+        return admit(nIterations, nTargets, cutoffsSeconds, maxTravelTimeSeconds, nStops, tables.toArray(), costs);
+    }
+
+    /** As above, with the cache key and point-major costs of each table given separately (for tests). */
+    static Admission admit (
+            int nIterations, int nTargets, int[] cutoffsSeconds, int maxTravelTimeSeconds, int nStops,
+            Object[] tableKeys, List<IntFunction<TIntIntMap>> costsForTables
+    ) {
+        final int nCutoffs = cutoffsSeconds.length;
+        if (!supports(nIterations, nTargets, nCutoffs)) return null;
+        final long words = (nIterations + 63L) / 64;
+        final long maskWords = (long) nTargets * nCutoffs * words;
+        final long prefixWords = (nIterations + 1L) * words;
+        final StopMajorEgress[] egress = new StopMajorEgress[tableKeys.length];
+        synchronized (STOP_MAJOR) {
+            final Scratch scratch = SCRATCH.get();
+            LIVE_SCRATCH.add(scratch);
+            final boolean growMasks = scratch.masks.length < maskWords;
+            final boolean growSort = scratch.keys.length < nIterations;
+            final boolean growRank = scratch.rank.length < nCutoffs;
+            long growth = 0, released = 0;
+            if (growMasks) {
+                growth += 8 * maskWords;
+                released += 8L * scratch.masks.length;
+            }
+            if (growSort) {
+                growth += 12L * nIterations + 8 * prefixWords;
+                released += 8L * scratch.keys.length + 4L * scratch.sortedTimes.length + 8L * scratch.prefixes.length;
+            }
+            if (growRank) {
+                growth += 4L * nCutoffs;
+                released += 4L * scratch.rank.length;
+            }
+            long tableBytes = 0, buildTemporary = 0;
+            boolean[] build = new boolean[tableKeys.length];
+            tables:
+            for (int i = 0; i < tableKeys.length; i++) {
+                for (int j = 0; j < i; j++) {
+                    if (tableKeys[j] == tableKeys[i]) continue tables;
+                }
+                StopMajorEgress cached = STOP_MAJOR.get(tableKeys[i]);
+                if (cached != null && cached.nStops == nStops) {
+                    egress[i] = cached;
+                    continue;
+                }
+                long links = countLinks(costsForTables.get(i), nTargets);
+                build[i] = true;
+                tableBytes += StopMajorEgress.bytes(nStops, links);
+                if (cached != null) released += cached.bytes();
+                // The per-stop cursor array and, at most, one sort key per link.
+                buildTemporary = Math.max(buildTemporary, 4L * nStops + 8L * links);
+            }
+            if (growth + tableBytes > 0) {
+                long retained = 0;
+                for (Scratch s : LIVE_SCRATCH) retained += s.bytes();
+                for (StopMajorEgress e : STOP_MAJOR.values()) retained += e.bytes();
+                long retainedAfter = retained - released + growth + tableBytes;
+                Runtime runtime = Runtime.getRuntime();
+                long unused = runtime.maxMemory() - (runtime.totalMemory() - runtime.freeMemory());
+                if (retainedAfter > retainedBudgetBytes() || growth + tableBytes + buildTemporary > unused) {
+                    memoryDenied.incrementAndGet();
+                    return null;
+                }
+                if (growMasks) {
+                    scratch.masks = new long[(int) maskWords];
+                    scratch.masksDirty = false;
+                }
+                if (growSort) {
+                    scratch.keys = new long[nIterations];
+                    scratch.sortedTimes = new int[nIterations];
+                    scratch.prefixes = new long[(int) prefixWords];
+                }
+                if (growRank) scratch.rank = new int[nCutoffs];
+                for (int i = 0; i < tableKeys.length; i++) {
+                    if (!build[i]) continue;
+                    egress[i] = new StopMajorEgress(nStops, nTargets, costsForTables.get(i));
+                    STOP_MAJOR.put(tableKeys[i], egress[i]);
+                    stopMajorBuilds.incrementAndGet();
+                }
+            }
+            for (int i = 0; i < tableKeys.length; i++) {
+                for (int j = 0; j < i && egress[i] == null; j++) {
+                    if (tableKeys[j] == tableKeys[i]) egress[i] = egress[j];
+                }
+            }
         }
-        if (scratch.rank.length < nCutoffs) scratch.rank = new int[nCutoffs];
+        return new Admission(
+                new StepCutoffMaskPropagation(nIterations, nTargets, cutoffsSeconds, maxTravelTimeSeconds), egress);
+    }
+
+    private static long countLinks (IntFunction<TIntIntMap> costsForTarget, int nTargets) {
+        long links = 0;
+        for (int t = 0; t < nTargets; t++) {
+            TIntIntMap costs = costsForTarget.apply(t);
+            if (costs != null) links += costs.size();
+        }
+        return links;
+    }
+
+    static long retainedBudgetBytes () {
+        long override = retainedBudgetOverrideBytes;
+        return override >= 0 ? override : (long) (Runtime.getRuntime().maxMemory() * RETAINED_HEAP_SHARE);
+    }
+
+    /** Bytes currently retained by the buffers of all live threads and all cached stop-major tables. */
+    static long retainedBytes () {
+        synchronized (STOP_MAJOR) {
+            long retained = 0;
+            for (Scratch s : LIVE_SCRATCH) retained += s.bytes();
+            for (StopMajorEgress e : STOP_MAJOR.values()) retained += e.bytes();
+            return retained;
+        }
     }
 
     /** Return the stop-major form of a transposed egress cost table, deriving it on first use. */
@@ -301,7 +502,8 @@ public final class StepCutoffMaskPropagation {
     public static String counters () {
         return "maskOrigins=" + maskOrigins.get() + ";maskTargets=" + maskTargets.get()
                 + ";fallbackPropagations=" + fallbackPropagations.get() + ";stopMajorBuilds=" + stopMajorBuilds.get()
-                + ";stopsSorted=" + stopsSorted.get() + ";egressLinksVisited=" + egressLinksVisited.get();
+                + ";stopsSorted=" + stopsSorted.get() + ";egressLinksVisited=" + egressLinksVisited.get()
+                + ";memoryDenied=" + memoryDenied.get();
     }
 
     static void checkIterations (int nIterations, int expected) {
