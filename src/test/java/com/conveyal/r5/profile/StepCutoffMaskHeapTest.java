@@ -32,12 +32,17 @@ public class StepCutoffMaskHeapTest {
     }
 
     private static Run probe (String maxHeap, int width, int height, int n) throws Exception {
+        return probe(maxHeap, width, height, n, 0);
+    }
+
+    private static Run probe (String maxHeap, int width, int height, int n, int ballastMib) throws Exception {
         String java = System.getProperty("java.home") + File.separator + "bin" + File.separator + "java";
         Path log = Files.createTempFile("step-cutoff-mask-heap", ".log");
         try {
             Process process = new ProcessBuilder(List.of(java, "-Xmx" + maxHeap, "-cp",
                     System.getProperty("java.class.path"), StepCutoffMaskHeapProbe.class.getName(),
-                    Integer.toString(width), Integer.toString(height), Integer.toString(n)))
+                    Integer.toString(width), Integer.toString(height), Integer.toString(n),
+                    Integer.toString(ballastMib)))
                     .redirectErrorStream(true).redirectOutput(log.toFile()).start();
             if (!process.waitFor(10, TimeUnit.MINUTES)) {
                 process.destroyForcibly();
@@ -74,6 +79,23 @@ public class StepCutoffMaskHeapTest {
         assertEquals(0, large.counter("fallbackPropagations"), large.line("COUNTERS "));
         assertTrue(small.line("ACCESSIBILITY ") != null && !small.line("ACCESSIBILITY ").endsWith("total=0.0"));
         assertEquals(large.line("ACCESSIBILITY "), small.line("ACCESSIBILITY "),
+                "The fallback and mask paths gave different accessibility.");
+    }
+
+    /// Masks of 28,032,000 bytes stay within a quarter of a 128 MiB heap, but 100 MiB of other live data leave too
+    /// little heap unused for them. Only the free-heap check can deny this case. Propagation must complete through
+    /// the fallback with the accessibility of the mask path in a larger heap.
+    @Test
+    public void liveDataLeavingTooLittleHeapDeniesMasksWithinShare () throws Exception {
+        Run crowded = probe("128m", 400, 365, 240, 100);
+        assertEquals(0, crowded.exit(), "Probe in 128 MiB with 100 MiB live failed:\n" + tail(crowded.output()));
+        assertEquals(1, crowded.counter("memoryDenied"), crowded.line("COUNTERS "));
+        assertEquals(1, crowded.counter("fallbackPropagations"), crowded.line("COUNTERS "));
+
+        Run roomy = probe("1g", 400, 365, 240);
+        assertEquals(0, roomy.exit(), "Probe in 1 GiB failed:\n" + tail(roomy.output()));
+        assertEquals(1, roomy.counter("maskOrigins"), roomy.line("COUNTERS "));
+        assertEquals(roomy.line("ACCESSIBILITY "), crowded.line("ACCESSIBILITY "),
                 "The fallback and mask paths gave different accessibility.");
     }
 

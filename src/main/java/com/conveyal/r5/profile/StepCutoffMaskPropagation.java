@@ -70,7 +70,7 @@ public final class StepCutoffMaskPropagation {
 
     private static final ThreadLocal<Scratch> SCRATCH = ThreadLocal.withInitial(Scratch::new);
 
-    /** Upper bound on the reusable mask buffer, in 64-bit words. */
+    /** Upper bound on the reusable mask buffer, in 64-bit words, set by the JVM array index limit only. */
     private static final long MAX_MASK_WORDS = Integer.MAX_VALUE - 64;
 
     /** Egress links of each stop as parallel arrays in increasing order of cost, then target. */
@@ -175,13 +175,21 @@ public final class StepCutoffMaskPropagation {
     private long sortedHere = 0;
     private long visitedHere = 0;
 
-    /** Whether the per-thread mask buffer for this many iterations, targets and cutoffs can be allocated. */
+    /**
+     * Whether the mask and prefix buffers for this many iterations, targets and cutoffs stay within the JVM array index
+     * limit. This says nothing about memory: whether the buffers fit in the heap is decided by {@link #admit}.
+     */
     public static boolean supports (int nIterations, int nTargets, int nCutoffs) {
         long words = (nIterations + 63L) / 64;
         return nIterations > 0 && nCutoffs > 0 && words * nTargets * nCutoffs <= MAX_MASK_WORDS
                 && (nIterations + 1L) * words <= MAX_MASK_WORDS;
     }
 
+    /**
+     * Allocates any buffer growth directly, without the memory check of {@link #admit}, and so can throw
+     * OutOfMemoryError for large dimensions. The propagator obtains instances only through admit; direct use is
+     * for tests.
+     */
     public StepCutoffMaskPropagation (int nIterations, int nTargets, int[] cutoffsSeconds, int maxTravelTimeSeconds) {
         checkArgument(supports(nIterations, nTargets, cutoffsSeconds.length));
         for (int c = 1; c < cutoffsSeconds.length; c++) {
