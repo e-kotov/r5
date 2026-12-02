@@ -5,6 +5,8 @@ import gnu.trove.map.TIntIntMap;
 import gnu.trove.map.hash.TIntIntHashMap;
 import org.junit.jupiter.api.Test;
 
+import java.util.Arrays;
+
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 
 /// Kernel checks of the step-cutoff mask propagation that use only its constructor, addTransit, countAndClear and
@@ -52,5 +54,30 @@ public class StepCutoffMaskPropagationTest {
         // Target 0 through stop 0: 160, 760, 1560 s. Target 1 through stop 2: 620, 1120 s.
         assertArrayEquals(new int[] {1, 2, 3}, counts[0]);
         assertArrayEquals(new int[] {0, 2, 2}, counts[1]);
+    }
+
+    /// An origin that was abandoned on this thread before finish() leaves bits in the reused mask buffer. The next
+    /// origin must clear them. The abandoned origin reaches every target on every iteration and the replacement
+    /// origin reaches far fewer, so any bit left over changes the replacement's counts.
+    @Test
+    public void abandonedOriginMasksAreClearedBeforeReuse () {
+        int n = 70, nStops = 2, nTargets = 3; // two 64-bit words per mask
+        var links = egress(nStops, nTargets, new int[] {0, 0, 30}, new int[] {1, 0, 300}, new int[] {2, 1, 30});
+        int[][] everywhere = new int[nStops][n]; // all zero: every iteration reaches every linked target
+        StepCutoffMaskPropagation abandoned = new StepCutoffMaskPropagation(n, nTargets, CUTOFFS_SECONDS, MAX_SECONDS);
+        abandoned.addTransit(everywhere, links, RoutingVariable.DURATION_SECONDS, 1300, 1200, null);
+        // No countAndClear and no finish for the abandoned origin.
+
+        int[][] sparse = new int[nStops][n];
+        for (int[] row : sparse) Arrays.fill(row, UNREACHED);
+        sparse[0][3] = 400;   // target 0 at 430 s, target 1 at 700 s
+        sparse[0][65] = 1000; // second word: target 0 at 1030 s, target 1 at 1300 s
+        sparse[1][10] = 1700; // target 2 at 1730 s
+        StepCutoffMaskPropagation masks = new StepCutoffMaskPropagation(n, nTargets, CUTOFFS_SECONDS, MAX_SECONDS);
+        masks.addTransit(sparse, links, RoutingVariable.DURATION_SECONDS, 1300, 1200, null);
+        int[][] counts = counts(masks, nTargets);
+        assertArrayEquals(new int[] {1, 2, 2}, counts[0]);
+        assertArrayEquals(new int[] {0, 1, 2}, counts[1]);
+        assertArrayEquals(new int[] {0, 0, 1}, counts[2]);
     }
 }
