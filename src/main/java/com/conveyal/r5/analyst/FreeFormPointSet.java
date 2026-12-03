@@ -7,6 +7,7 @@ import gnu.trove.list.TIntList;
 import gnu.trove.list.array.TIntArrayList;
 import org.locationtech.jts.geom.Coordinate;
 import org.locationtech.jts.geom.Envelope;
+import org.locationtech.jts.index.strtree.STRtree;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -41,6 +42,28 @@ public class FreeFormPointSet extends PointSet {
 
     /** The number of opportunities located at each point. */
     private final double[] counts;
+
+    /** Spatial index for stop-envelope queries, constructed lazily once coordinates are populated. */
+    private transient STRtree pointIndex;
+
+    private synchronized STRtree getPointIndex () {
+        if (pointIndex == null) {
+            STRtree index = new STRtree();
+            for (int i = 0; i < lats.length; i++) {
+                double lat = lats[i];
+                double lon = lons[i];
+                if (Double.isFinite(lat) && Double.isFinite(lon)) {
+                    index.insert(new Envelope(lon, lon, lat, lat), i);
+                }
+            }
+            // JTS computes bounds lazily. Finish that mutation under this lock before concurrent queries.
+            if (!index.isEmpty()) {
+                index.getRoot().getBounds();
+            }
+            pointIndex = index;
+        }
+        return pointIndex;
+    }
 
     // TODO check that all identifiers are unique
 
@@ -219,10 +242,17 @@ public class FreeFormPointSet extends PointSet {
         double north = fixedDegreesToFloating(envelopeFixedDegrees.getMaxY());
         double south = fixedDegreesToFloating(envelopeFixedDegrees.getMinY());
         TIntList pointsInEnvelope = new TIntArrayList();
-        // Pixels are truncated toward zero, and coords increase toward East and South in web Mercator, so <= south/east.
-        for (int i = 0; i < lats.length; i++) {
-            if (lats[i] < north && lats[i] > south && lons[i] < east && lons[i] > west) pointsInEnvelope.add(i);
-        }
+        if (lats.length == 0 || !(west < east && south < north)) return pointsInEnvelope;
+        STRtree index = getPointIndex();
+        if (index.isEmpty()) return pointsInEnvelope;
+        index.query(new Envelope(west, east, south, north), item -> {
+            int i = (int) item;
+            // JTS includes envelope edges. Freeform queries use an open interval on both axes.
+            if (lats[i] < north && lats[i] > south && lons[i] < east && lons[i] > west) {
+                pointsInEnvelope.add(i);
+            }
+        });
+        pointsInEnvelope.sort(); // Preserve the original point-set order.
         return pointsInEnvelope;
     }
 

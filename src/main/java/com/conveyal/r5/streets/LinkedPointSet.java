@@ -597,11 +597,14 @@ public class LinkedPointSet implements Serializable {
                                      RoutingVariable routingVariable,
                                      Envelope envelopeAroundStop) {
 
-        int nPoints = this.size();
-        TIntIntMap costToPoint = new TIntIntHashMap(nPoints, 0.5f, Integer.MAX_VALUE, Integer.MAX_VALUE);
         Edge edge = streetLayer.edgeStore.getCursor();
         // We may not even need a distance table zone: we could just skip all points whose vertices are not in the router result.
         TIntList relevantPoints = pointSet.getPointsInEnvelope(envelopeAroundStop);
+        if (relevantPoints.isEmpty()) {
+            return null;
+        }
+        int maxEntries = Math.min(relevantPoints.size(), this.size());
+        TIntIntMap costToPoint = new TIntIntHashMap(maxEntries, 0.5f, Integer.MAX_VALUE, Integer.MAX_VALUE);
         // This is not correcting for the fact that the method returns false positives, but that should be harmless.
         // It's returning every point in the bounding box. But it is also sensitive to which vertices are in the map.
         relevantPoints.forEach(p -> {
