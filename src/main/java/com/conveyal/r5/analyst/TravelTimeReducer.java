@@ -182,7 +182,7 @@ public class TravelTimeReducer {
      * tempting to just truncate to ints instead of ceiling but this gives different results on integer
      * boundaries.
      */
-    private static int findPercentileIndex(int nElements, double percentile) {
+    static int findPercentileIndex(int nElements, double percentile) {
         return (int)(Math.ceil(percentile / 100 * nElements) - 1);
     }
 

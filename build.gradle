@@ -41,6 +41,7 @@ test {
                '--add-opens=java.base/java.time=ALL-UNNAMED',
                '--add-opens=java.base/java.time.zone=ALL-UNNAMED',
                '--add-opens=java.base/java.lang=ALL-UNNAMED']
+    testLogging { events 'failed'; exceptionFormat 'full' }
 }
 
 // Set up publication of jar files to GitHub Packages Maven repository.
