@@ -42,7 +42,6 @@ class TravelTimeReducerTest {
             long pn = (long) p * Integer.MAX_VALUE;
             assertTrue(idx >= 0 && 100L * idx < pn && pn <= 100L * (idx + 1));
         }
-        assertThrows(IllegalArgumentException.class, () -> TravelTimeReducer.findPercentileIndex(0, 50));
         assertThrows(IllegalArgumentException.class, () -> TravelTimeReducer.findPercentileIndex(100, 0));
         assertThrows(IllegalArgumentException.class, () -> TravelTimeReducer.findPercentileIndex(100, 101));
     }
@@ -57,6 +56,14 @@ class TravelTimeReducerTest {
         reducer.extractTravelTimePercentilesAndRecord(0, timesSeconds);
         OneOriginResult result = reducer.finish();
         assertArrayEquals(new int[] {6, 13, 27, 54, 55}, result.travelTimes.getTarget(0));
+    }
+
+    /** A zero-length time window gives zero iterations, but street-only travel times must still be recorded. */
+    @Test
+    void streetOnlyTravelTimeWithZeroLengthTimeWindow () throws Exception {
+        TravelTimeReducer reducer = createReducer(0, new int[] {50});
+        reducer.recordUnvaryingTravelTimeAtTarget(0, 10 * 60);
+        assertArrayEquals(new int[] {10}, reducer.finish().travelTimes.getTarget(0));
     }
 
     /** At N = 100, p = 7, cutoff = 30 min: 7 iterations below the cutoff count; 6 do not. */
