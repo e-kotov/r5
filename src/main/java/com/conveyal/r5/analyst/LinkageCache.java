@@ -28,12 +28,14 @@ public class LinkageCache {
     private static final Logger LOG = LoggerFactory.getLogger(LinkageCache.class);
 
     /**
-     * Maximum number of street network linkages and associated egress tables to retain in this LinkageCache.
+     * Maximum number of evictable entries retained in the Guava {@link #linkageCache}.
      * This is a crude way of limiting memory consumption, and would ideally be replaced with a WeighingCache.
      * However, the memory consumption of a particular linkage is difficult to quantify, as the bulk of the data
      * is distance tables, and multiple linkages may share a large number of references to reused distance tables.
-     * Since every Scenario including the baseline has its own StreetLayer instance, we could for example hold linkages
-     * (with associated distance tables) for walk, bike, and car egress for 2 scenarios plus the baseline at once.
+     * Note that {@link #linkageMap} sits outside this limit, and a retained scenario entry keeps a reference to its
+     * {@code baseLinkage} even if that base entry is later evicted. Since every Scenario including the baseline has
+     * its own StreetLayer instance, we could for example hold linkages (with associated distance tables) for walk,
+     * bike, and car egress for 2 scenarios plus the baseline at once.
      */
     public static int LINKAGE_CACHE_SIZE = 9;
 
@@ -101,10 +103,10 @@ public class LinkageCache {
                 }
             }
 
-            // Case 2: We may already have a linkage for exactly the same PointSet, but for the base street layer
-            // on which a scenario street layer was built.
+            // Case 2: We may already have a linkage for the base street layer on which a scenario street layer was built.
             // If this StreetLayer is a part of a scenario and is therefore wrapping a base StreetLayer we need
-            // to recursively fetch / create a linkage for that base StreetLayer so we don't duplicate work.
+            // to recursively fetch / create a canonical linkage for that base StreetLayer so we don't duplicate work.
+            PointSet linkagePointSet = key.pointSet;
             LinkedPointSet baseLinkage = null;
             if (key.streetLayer.isScenarioCopy()) {
                 LOG.info("Basing linkage for ({}, {}) on the linkage for ({}, {}).",
@@ -113,17 +115,25 @@ public class LinkageCache {
                     key.streetLayer.baseStreetLayer,
                     key.streetMode
                 );
+                // Exact coordinate-keyed freeform point sets keep their untransposed scenario base linkages in a separate
+                // cache key partition so base-network propagation cannot destructively transpose a shared base table
+                // before or during scenario table copying, while preserving canonical base-linkage reuse across scenarios.
+                boolean isolateScenarioBase = isCoordinateKeyedFreeForm(key.pointSet);
                 // LinkageCache.this accesses the instance of the outer class.
-                baseLinkage = LinkageCache.this.getLinkage(
+                baseLinkage = LinkageCache.this.getCanonicalLinkage(
                     key.pointSet,
                     key.streetLayer.baseStreetLayer,
-                    key.streetMode
+                    key.streetMode,
+                    isolateScenarioBase
                 );
+                if (isolateScenarioBase) {
+                    linkagePointSet = baseLinkage.pointSet;
+                }
             }
 
             // Build a new linkage from this PointSet to the supplied StreetNetwork,
             // initialized with the existing linkage to the base StreetNetwork when relevant.
-            return new LinkedPointSet(key.pointSet, key.streetLayer, key.streetMode, baseLinkage);
+            return new LinkedPointSet(linkagePointSet, key.streetLayer, key.streetMode, baseLinkage);
         }
     }
 
@@ -154,16 +164,36 @@ public class LinkageCache {
                 .build(new LinkageCacheLoader());
     }
 
+    private static boolean isCoordinateKeyedFreeForm (PointSet pointSet) {
+        return pointSet != null && pointSet.getClass() == FreeFormPointSet.class
+                && ((FreeFormPointSet) pointSet).hasFixedCoordinates();
+    }
+
     /**
      * Find or build a linkage associating each feature in this PointSet with a nearby edge in the StreetLayer.
      * This is a rather slow operation involving a lot of geometry calculations, so we cache the resulting
      * LinkedPointSets. This method returns a linkage from the cache if this operation has already been performed.
      */
     public LinkedPointSet getLinkage (PointSet pointSet, StreetLayer streetLayer, StreetMode streetMode) {
+        LinkedPointSet value = getCanonicalLinkage(pointSet, streetLayer, streetMode, false);
+        // A coordinate-keyed freeform key can match a different instance with identical coordinates (see Key).
+        // Return a view carrying the caller's own instance; cached entries and parent references stay canonical.
+        if (value.pointSet != pointSet && isCoordinateKeyedFreeForm(pointSet)) {
+            return value.forEquivalentPointSet(pointSet);
+        }
+        return value;
+    }
+
+    private LinkedPointSet getCanonicalLinkage (
+            PointSet pointSet,
+            StreetLayer streetLayer,
+            StreetMode streetMode,
+            boolean forScenarioBase
+    ) {
         try {
-            Key key = new Key(pointSet, streetLayer, streetMode);
+            Key key = new Key(pointSet, streetLayer, streetMode, forScenarioBase);
             LOG.info("Seeking linkage for {} in cache...", key);
-            LinkedPointSet value = linkageMap.get(key);
+            LinkedPointSet value = forScenarioBase ? null : linkageMap.get(key);
             // Try the unevictable map before falling back on the evictable cache.
             if (value == null) {
                 value = linkageCache.get(key);
@@ -175,17 +205,28 @@ public class LinkageCache {
     }
 
     /**
-     * Combines the attributes that uniquely identify a linkage.
+     * Combines the attributes that uniquely identify a linkage. Point sets are compared by identity, except that exact
+     * {@link FreeFormPointSet} instances with fixed, identical coordinates in the same order under
+     * {@link java.util.Arrays#equals(double[], double[])} are the same linkage input. Subclasses keep identity semantics
+     * because they may override virtual coordinate accessors. Street layer (hence network and scenario) and street mode
+     * remain part of the key, and scenario base linkages for coordinate-keyed freeform sets occupy their own key
+     * partition so base-layer propagation cannot transpose them. No serialized field is added.
      */
     private static class Key implements Serializable {
         PointSet pointSet;
         StreetLayer streetLayer;
         StreetMode streetMode;
+        private final transient boolean forScenarioBase;
 
         public Key (PointSet pointSet, StreetLayer streetLayer, StreetMode streetMode) {
+            this(pointSet, streetLayer, streetMode, false);
+        }
+
+        private Key (PointSet pointSet, StreetLayer streetLayer, StreetMode streetMode, boolean forScenarioBase) {
             this.pointSet = pointSet;
             this.streetLayer = streetLayer;
             this.streetMode = streetMode;
+            this.forScenarioBase = forScenarioBase;
         }
 
         @Override
@@ -193,18 +234,37 @@ public class LinkageCache {
             if (this == o) return true;
             if (o == null || getClass() != o.getClass()) return false;
             Key key = (Key) o;
-            return Objects.equals(pointSet, key.pointSet)
+            return forScenarioBase == key.forScenarioBase
+                    && samePointSet(pointSet, key.pointSet)
                     && Objects.equals(streetLayer, key.streetLayer)
                     && streetMode == key.streetMode;
         }
 
         @Override
         public int hashCode () {
-            return Objects.hash(pointSet, streetLayer, streetMode);
+            return Objects.hash(pointSetHash(pointSet), streetLayer, streetMode, forScenarioBase);
+        }
+
+        private static boolean samePointSet (PointSet a, PointSet b) {
+            if (a == b) return true;
+            if (isCoordinateKeyedFreeForm(a) && isCoordinateKeyedFreeForm(b)) {
+                return ((FreeFormPointSet) a).sameFixedCoordinates((FreeFormPointSet) b);
+            }
+            return Objects.equals(a, b);
+        }
+
+        private static int pointSetHash (PointSet pointSet) {
+            if (isCoordinateKeyedFreeForm(pointSet)) {
+                return ((FreeFormPointSet) pointSet).coordinateHash();
+            }
+            return Objects.hashCode(pointSet);
         }
 
         @Override
         public String toString () {
+            if (forScenarioBase) {
+                return String.format("(%s, %s, %s, scenario-base)", pointSet, streetLayer, streetMode);
+            }
             return String.format("(%s, %s, %s)", pointSet, streetLayer, streetMode);
         }
     }
