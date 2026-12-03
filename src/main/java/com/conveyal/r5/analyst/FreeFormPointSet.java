@@ -43,6 +43,17 @@ public class FreeFormPointSet extends PointSet {
     /** The number of opportunities located at each point. */
     private final double[] counts;
 
+    /**
+     * True only when the constructor or factory that created this instance populated fixed coordinate arrays whose
+     * contents cannot change afterwards. Exact {@link FreeFormPointSet} instances with identical coordinates in the same
+     * order can then share street linkages and egress cost tables. Transient, so the Kryo serialized shape is unchanged;
+     * a deserialized instance falls back to identity.
+     */
+    private final transient boolean coordinatesFixed;
+
+    /** Hash of the fixed coordinates in order, consistent with {@link #sameFixedCoordinates}. Zero when not fixed. */
+    private final transient int coordinateHash;
+
     /** Spatial index for stop-envelope queries, constructed lazily once coordinates are populated. */
     private transient STRtree pointIndex;
 
@@ -131,18 +142,22 @@ public class FreeFormPointSet extends PointSet {
         int rec = -1;
         try (InputStream csvInputStream = csvInputStreamProvider.getInputStream()) {
             CsvReader reader = new CsvReader(csvInputStream, ',', StandardCharsets.UTF_8);
-            FreeFormPointSet ret = new FreeFormPointSet(nRecs);
-            ret.name = countField != null ? countField : "[COUNT]";
+            String[] ids = new String[nRecs];
+            double[] lats = new double[nRecs];
+            double[] lons = new double[nRecs];
+            double[] counts = new double[nRecs];
             reader.readHeaders();
             while (reader.readRecord()) {
                 rec = (int) reader.getCurrentRecord();
-                ret.lats[rec] = Double.parseDouble(reader.get(latCol));
-                ret.lons[rec] = Double.parseDouble(reader.get(lonCol));
+                lats[rec] = Double.parseDouble(reader.get(latCol));
+                lons[rec] = Double.parseDouble(reader.get(lonCol));
                 // If ID column was specified and present, use it. Otherwise, use record number as ID.
-                ret.ids[rec] = idCol < 0 ? String.valueOf(rec) : reader.get(idCol);
+                ids[rec] = idCol < 0 ? String.valueOf(rec) : reader.get(idCol);
                 // If count column was specified and present, use it. Otherwise, one opportunity per point.
-                ret.counts[rec] = countCol < 0 ? 1D : Double.parseDouble(reader.get(countCol));
+                counts[rec] = countCol < 0 ? 1D : Double.parseDouble(reader.get(countCol));
             }
+            FreeFormPointSet ret = new FreeFormPointSet(ids, lats, lons, counts);
+            ret.name = countField != null ? countField : "[COUNT]";
             checkWgsEnvelopeSize(ret.getWgsEnvelope(), "freeform pointset");
             return ret;
         } catch (NumberFormatException nfe) {
@@ -153,14 +168,40 @@ public class FreeFormPointSet extends PointSet {
     }
 
 
+    private FreeFormPointSet (String[] ids, double[] lats, double[] lons, double[] counts) {
+        this.ids = ids;
+        this.lats = lats;
+        this.lons = lons;
+        this.counts = counts;
+        this.coordinateHash = computeCoordinateHash(lats, lons);
+        this.coordinatesFixed = true;
+    }
+
+    private static int computeCoordinateHash (double[] lats, double[] lons) {
+        return 31 * Arrays.hashCode(lats) + Arrays.hashCode(lons);
+    }
+
+    /** Whether linkage caches may match this exact {@link FreeFormPointSet} instance by coordinate content rather than identity. */
+    boolean hasFixedCoordinates () {
+        return coordinatesFixed && getClass() == FreeFormPointSet.class;
+    }
+
+    int coordinateHash () {
+        return coordinateHash;
+    }
+
     /**
-     * @param capacity expected number of features to be added to this FreeFormPointSet.
+     * Whether both point sets are exact {@link FreeFormPointSet} instances with fixed coordinates, the same point
+     * count, and identical latitude and longitude arrays in the same order under {@link Arrays#equals(double[], double[])}
+     * ({@code Double.doubleToLongBits} semantics, distinguishing signed zero and canonicalizing NaNs). Identifiers and
+     * opportunity counts are deliberately not compared: callers read those from their own instance, and linkages and
+     * egress cost tables do not depend on them.
      */
-    private FreeFormPointSet(int capacity) {
-        ids = new String[capacity];
-        lats = new double[capacity];
-        lons = new double[capacity];
-        counts = new double[capacity];
+    boolean sameFixedCoordinates (FreeFormPointSet other) {
+        if (other == this) return hasFixedCoordinates();
+        return other != null && hasFixedCoordinates() && other.hasFixedCoordinates()
+                && coordinateHash == other.coordinateHash
+                && Arrays.equals(lats, other.lats) && Arrays.equals(lons, other.lons);
     }
 
     @Override
@@ -232,6 +273,9 @@ public class FreeFormPointSet extends PointSet {
             counts[i] = data.readDouble();
         }
         data.close();
+        // Every array is complete and no method writes to it after this point.
+        coordinateHash = computeCoordinateHash(lats, lons);
+        coordinatesFixed = true;
     }
 
     @Override
@@ -289,7 +333,10 @@ public class FreeFormPointSet extends PointSet {
 
     /** Construct a freeform point set containing one opportunity at each specified geographic coordinate. */
     public FreeFormPointSet (Coordinate... coordinates) {
-        this(coordinates.length);
+        this.ids = new String[coordinates.length];
+        this.lats = new double[coordinates.length];
+        this.lons = new double[coordinates.length];
+        this.counts = new double[coordinates.length];
         int i = 0;
         for (Coordinate coordinate : coordinates) {
             ids[i] = Integer.toString(i);
@@ -298,6 +345,8 @@ public class FreeFormPointSet extends PointSet {
             counts[i] = 1;
             i++;
         }
+        coordinateHash = computeCoordinateHash(lats, lons);
+        coordinatesFixed = true;
     }
 
     /**
@@ -305,14 +354,19 @@ public class FreeFormPointSet extends PointSet {
      * coordinate. The two arrays must be of equal length.
      */
     public FreeFormPointSet (Coordinate[] coordinates, double[] opportunityCounts) {
-        this(coordinates.length);
         checkArgument(coordinates.length == opportunityCounts.length,
                 "There must be exactly one opportunity count per coordinate.");
+        this.ids = new String[coordinates.length];
+        this.lats = new double[coordinates.length];
+        this.lons = new double[coordinates.length];
+        this.counts = new double[coordinates.length];
         for (int i = 0; i < coordinates.length; i++) {
             ids[i] = Integer.toString(i);
             lons[i] = coordinates[i].x;
             lats[i] = coordinates[i].y;
             counts[i] = opportunityCounts[i];
         }
+        coordinateHash = computeCoordinateHash(lats, lons);
+        coordinatesFixed = true;
     }
 }
