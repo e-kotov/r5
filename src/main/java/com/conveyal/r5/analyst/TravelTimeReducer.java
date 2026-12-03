@@ -202,16 +202,14 @@ public class TravelTimeReducer {
      * <p>
      * The formula given on Wikipedia next to definition cited above uses ceiling for one-based indexes. It is
      * tempting to just truncate to ints instead of ceiling but this gives different results on integer
-     * boundaries.
-     * <p>
-     * This is the upstream R5 formula, unchanged here. It is evaluated in floating point, so where percentile * N / 100
-     * is a whole number the product can round just above it and the ceiling then yields one more than the exact
-     * nearest rank. With 100 iterations this happens for percentiles 7, 14, 28, 55 and 56 (for example 7 / 100 * 100
-     * is 7.000000000000001, giving index 7 where the exact index is 6). No integer percentile is affected with 60,
-     * 120 or 240 iterations. Both the sorting reducer and recordStepAccessibilityCounts use these same indexes.
+     * boundaries. We compute the ceiling in exact 64-bit integer arithmetic rather than floating point so
+     * exact integer multiples of 100 (for example {@code 7 / 100.0 * 100 == 7.000000000000001}) do not overshoot.
+     * Both the sorting reducer and {@link #recordStepAccessibilityCounts} use these same indexes.
      */
-    private static int findPercentileIndex(int nElements, double percentile) {
-        return (int)(Math.ceil(percentile / 100 * nElements) - 1);
+    static int findPercentileIndex(int nElements, int percentile) {
+        checkArgument(nElements > 0, "Number of elements must be positive.");
+        checkArgument(percentile > 0 && percentile <= 100, "Percentile must be in range [1, 100].");
+        return (int) (Math.ceilDiv((long) percentile * nElements, 100L) - 1L);
     }
 
     /**

@@ -148,7 +148,7 @@ public class StepCutoffMaskAdmissionTest {
 
     /// Regional step-accessibility tasks on a scheduled grid network give bitwise identical accessibility through the
     /// mask path and, with admission denied, through the per-iteration path. Window lengths of 100 and 130 minutes
-    /// give 100 iterations (including the percentiles whose floating-point rank differs from the exact nearest rank)
+    /// give 100 iterations (including percentiles 7, 14 and 55 at exact integer boundaries)
     /// and three 64-bit mask words.
     @Test
     public void maskAndDeniedPathsAgreeOnGridNetwork () throws Exception {

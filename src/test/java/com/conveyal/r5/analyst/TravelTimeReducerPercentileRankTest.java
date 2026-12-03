@@ -12,13 +12,10 @@ import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
-/// DOCUMENTATION OF UPSTREAM R5 BEHAVIOUR, NOT A SPECIFICATION. The percentile index formula in TravelTimeReducer is
-/// unchanged from upstream R5 and is evaluated in floating point. With 100 iterations, percentile 7 maps to index 7
-/// (the eighth smallest time) where the exact nearest rank is index 6. A destination reached below the cutoff on
-/// exactly 7 of 100 iterations therefore does not count at the 7th percentile. These tests record that current
-/// behaviour, in both the sorting reducer and the count-based step reducer, so that a deliberate change to the
-/// formula is visible. If the formula is changed on purpose, change these expectations with it.
+/// Exact nearest-rank percentile indexing tests for both the sorting reducer and the count-based step reducer.
 public class TravelTimeReducerPercentileRankTest {
 
     private static TravelTimeReducer reducer (int nIterations, int percentile) throws Exception {
@@ -57,18 +54,42 @@ public class TravelTimeReducerPercentileRankTest {
     }
 
     @Test
-    public void upstreamFloatingPointRankAtSevenOfOneHundred () throws Exception {
-        // Exact nearest rank would count this destination; upstream R5's index does not.
-        assertEquals(0, accessibility(100, 7, 7)[0]);
-        assertEquals(0, accessibility(100, 7, 7)[1]);
-        assertEquals(1, accessibility(100, 7, 8)[0]);
-        assertEquals(1, accessibility(100, 7, 8)[1]);
-        // Percentile 8 at 100 iterations has no rounding excess: 8 of 100 is enough.
+    public void exactIntegerCeilingRankParityInBothReducers () throws Exception {
+        // At N=100, exact nearest rank for p in {7, 14, 28, 55, 56} is index p - 1 (requiring p iterations below cutoff).
+        for (int p : new int[] {7, 14, 28, 55, 56}) {
+            assertEquals(p - 1, TravelTimeReducer.findPercentileIndex(100, p));
+            assertEquals(0, accessibility(100, p, p - 1)[0]);
+            assertEquals(0, accessibility(100, p, p - 1)[1]);
+            assertEquals(1, accessibility(100, p, p)[0]);
+            assertEquals(1, accessibility(100, p, p)[1]);
+        }
+        // Percentile 8 at 100 iterations: 8 of 100 counts, 7 does not.
+        assertEquals(0, accessibility(100, 8, 7)[0]);
+        assertEquals(0, accessibility(100, 8, 7)[1]);
         assertEquals(1, accessibility(100, 8, 8)[0]);
         assertEquals(1, accessibility(100, 8, 8)[1]);
-        // Percentile 7 at 120 iterations: 8.4 rounds up to rank 9 exactly as nearest rank does.
+        // Percentile 7 at 120 iterations: ceil(8.4) = 9 -> index 8 (9 below counts, 8 does not).
         assertEquals(0, accessibility(120, 7, 8)[0]);
+        assertEquals(0, accessibility(120, 7, 8)[1]);
         assertEquals(1, accessibility(120, 7, 9)[0]);
         assertEquals(1, accessibility(120, 7, 9)[1]);
+    }
+
+    @Test
+    public void findPercentileIndexMatchesExactNearestRankSweep () {
+        for (int n = 1; n <= 10_000; n++) {
+            for (int p = 1; p <= 100; p++) {
+                int idx = TravelTimeReducer.findPercentileIndex(n, p);
+                long expected = ((long) p * n + 99L) / 100L - 1L;
+                assertEquals(expected, idx, "Mismatch at N=" + n + ", p=" + p);
+                long pn = (long) p * n;
+                assertTrue(100L * idx < pn && pn <= 100L * (idx + 1),
+                        "Nearest-rank inequality failed at N=" + n + ", p=" + p + ", idx=" + idx);
+            }
+        }
+        assertEquals(Integer.MAX_VALUE - 1, TravelTimeReducer.findPercentileIndex(Integer.MAX_VALUE, 100));
+        assertThrows(IllegalArgumentException.class, () -> TravelTimeReducer.findPercentileIndex(0, 50));
+        assertThrows(IllegalArgumentException.class, () -> TravelTimeReducer.findPercentileIndex(100, 0));
+        assertThrows(IllegalArgumentException.class, () -> TravelTimeReducer.findPercentileIndex(100, 101));
     }
 }
