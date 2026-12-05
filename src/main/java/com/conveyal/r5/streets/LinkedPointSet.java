@@ -127,6 +127,14 @@ public class LinkedPointSet implements Serializable {
     private OnDemandEgressTable onDemandEgressTable;
 
     /**
+     * Non-null when this object is a view of an existing linkage for an equivalent point set (same coordinates in the
+     * same order, but a different instance). The view shares that linkage's immutable arrays and delegates its egress
+     * tables, so tables are built at most once and only when needed. Transient, so the serialized shape is unchanged;
+     * the cache never retains views.
+     */
+    private final transient LinkedPointSet sharedLinkage;
+
+    /**
      * A LinkedPointSet is a PointSet that has been pre-connected to a StreetLayer in a non-destructive, reversible way.
      * These objects are long-lived and not extremely numerous, so we keep references to the objects it was built from.
      * Besides they are useful for later processing of LinkedPointSets. However once we start evicting
@@ -148,6 +156,7 @@ public class LinkedPointSet implements Serializable {
         this.streetMode = streetMode;
         this.baseLinkage = baseLinkage;
         this.cropped = false; // This allows calling the correct cost table builder function later, see Javadoc on field.
+        this.sharedLinkage = null;
 
         final int nPoints = pointSet.featureCount();
 
@@ -196,6 +205,48 @@ public class LinkedPointSet implements Serializable {
     }
 
     /**
+     * View of an existing linkage for a different point set instance with the same coordinates in the same order. Every
+     * linkage array is shared rather than copied; none is written after construction. For an uncropped scenario linkage,
+     * its {@code baseLinkage} is wrapped as a view of the canonical parent for the same caller instance so that
+     * {@code baseLinkage.pointSet == pointSet} continues to hold without storing views inside cached objects.
+     */
+    private LinkedPointSet (LinkedPointSet source, PointSet equivalentPointSet) {
+        LinkedPointSet canonical = source.canonical();
+        this.pointSet = equivalentPointSet;
+        this.streetLayer = canonical.streetLayer;
+        this.streetMode = canonical.streetMode;
+        this.baseLinkage = (canonical.baseLinkage != null && !canonical.cropped)
+                ? canonical.baseLinkage.forEquivalentPointSet(equivalentPointSet)
+                : canonical.baseLinkage;
+        this.cropped = canonical.cropped;
+        this.edges = canonical.edges;
+        this.distancesToEdge_mm = canonical.distancesToEdge_mm;
+        this.distances0_mm = canonical.distances0_mm;
+        this.distances1_mm = canonical.distances1_mm;
+        this.sharedLinkage = canonical;
+    }
+
+    private LinkedPointSet canonical () {
+        return (sharedLinkage != null) ? sharedLinkage : this;
+    }
+
+    /**
+     * Return this linkage if it is for exactly the supplied instance, the underlying canonical linkage if its
+     * point set matches, or otherwise a view carrying the supplied instance. Callers rely on {@code linkage.pointSet}
+     * being their own object, for example when merging {@link PointSetTimes} or enforcing
+     * {@code baseLinkage.pointSet == pointSet}. The caller must have established that the coordinates are identical and
+     * in the same order, as LinkageCache does for exact freeform point sets whose coordinates are fixed.
+     */
+    public LinkedPointSet forEquivalentPointSet (PointSet equivalentPointSet) {
+        if (equivalentPointSet == pointSet) return this;
+        if (sharedLinkage != null && equivalentPointSet == sharedLinkage.pointSet) return sharedLinkage;
+        if (equivalentPointSet.featureCount() != edges.length) {
+            throw new IllegalArgumentException("An equivalent point set must have the same number of points.");
+        }
+        return new LinkedPointSet(this, equivalentPointSet);
+    }
+
+    /**
      * Construct a new LinkedPointSet for a grid that falls entirely within an existing gridded LinkedPointSet.
      * FIXME in fact this does not require the subgrid to fall entirely within the existing grid.
      *       Change Javadoc to reflect actual behaviour.
@@ -225,6 +276,7 @@ public class LinkedPointSet implements Serializable {
         this.streetMode = sourceLinkage.streetMode;
         this.baseLinkage = sourceLinkage;
         this.cropped = true; // This allows calling the correct cost table builder function later, see Javadoc on field.
+        this.sharedLinkage = null;
 
         int nCells = subGrid.extents.width * subGrid.extents.height;
         edges = new int[nCells];
@@ -274,6 +326,10 @@ public class LinkedPointSet implements Serializable {
      * factory class could depend on only a progressListener and the current LinkedPointSet.
      */
     public synchronized EgressCostTable getEgressCostTable (ProgressListener progressListener) {
+        if (sharedLinkage != null) {
+            // Never build a second table for a view: the shared linkage builds it once, under its own lock.
+            return sharedLinkage.getEgressCostTable(progressListener);
+        }
         if (this.egressCostTable == null) {
             if (this.cropped) {
                 // This LinkedPointSet was simply cropped out of a larger existing one.
@@ -306,6 +362,9 @@ public class LinkedPointSet implements Serializable {
     /// changed streets. A linkage produced by cropping also owns its own table, since its base
     /// linkage is for a different PointSet with different point indexes.
     public OnDemandEgressTable getOnDemandEgressTable () {
+        if (sharedLinkage != null) {
+            return sharedLinkage.getOnDemandEgressTable();
+        }
         LinkedPointSet owner = onDemandEgressTableOwner();
         // Scenarios are only ever applied to base networks, never to other scenario networks, so
         // ownership resolution needs only a single step. Fail fast if that ever changes.
@@ -325,9 +384,12 @@ public class LinkedPointSet implements Serializable {
     /// LinkedPointSet. It could be this linkage's base linkage if this linkage is an identical copy
     /// of the base (when a scenario doesn't modify the streets), otherwise this instance.
     private LinkedPointSet onDemandEgressTableOwner () {
+        if (sharedLinkage != null) {
+            return sharedLinkage.onDemandEgressTableOwner();
+        }
         boolean streetsUnmodified = streetLayer.isScenarioCopy() && !streetLayer.edgeStore.isExtendOnlyCopy();
         if (streetsUnmodified && baseLinkage != null && baseLinkage.pointSet == pointSet) {
-            return baseLinkage;
+            return baseLinkage.canonical();
         }
         return this;
     }
@@ -597,11 +659,14 @@ public class LinkedPointSet implements Serializable {
                                      RoutingVariable routingVariable,
                                      Envelope envelopeAroundStop) {
 
-        int nPoints = this.size();
-        TIntIntMap costToPoint = new TIntIntHashMap(nPoints, 0.5f, Integer.MAX_VALUE, Integer.MAX_VALUE);
         Edge edge = streetLayer.edgeStore.getCursor();
         // We may not even need a distance table zone: we could just skip all points whose vertices are not in the router result.
         TIntList relevantPoints = pointSet.getPointsInEnvelope(envelopeAroundStop);
+        if (relevantPoints.isEmpty()) {
+            return null;
+        }
+        int maxEntries = Math.min(relevantPoints.size(), this.size());
+        TIntIntMap costToPoint = new TIntIntHashMap(maxEntries, 0.5f, Integer.MAX_VALUE, Integer.MAX_VALUE);
         // This is not correcting for the fact that the method returns false positives, but that should be harmless.
         // It's returning every point in the bounding box. But it is also sensitive to which vertices are in the map.
         relevantPoints.forEach(p -> {
