@@ -111,13 +111,22 @@ public class RaptorState {
      */
     public final BitSet nonTransferStopsUpdated = new BitSet();
 
+    // A finite non-transfer time implies a finite best time, so one index covers both label arrays.
+    // Only the worker's schedule-only states use it. Those states own all writes to their labels.
+    private final BitSet reachableStops;
+
     /**
      * Create a RaptorState for a network with a particular number of stops, and a given maximum travel duration.
      * Travel times to all stops are initialized to UNREACHED, which will be improved upon by the search process.
      * The previous round field is left null and should be set as needed by the code calling this constructor.
      */
     public RaptorState (int nStops, int maxDurationSeconds) {
+        this(nStops, maxDurationSeconds, false);
+    }
+
+    RaptorState (int nStops, int maxDurationSeconds, boolean indexReachableStops) {
         this.maxDurationSeconds = maxDurationSeconds;
+        this.reachableStops = indexReachableStops ? new BitSet() : null;
 
         // Array slot for every stop is initialized to the maximum integer value, which the search will improve upon.
         this.bestTimes = newIntArray(nStops, UNREACHED);
@@ -139,6 +148,7 @@ public class RaptorState {
      * to the previous round's state (which should be set as needed by the caller).
      */
     private RaptorState (RaptorState state) {
+        this.reachableStops = state.reachableStops == null ? null : (BitSet) state.reachableStops.clone();
         this.bestTimes = Arrays.copyOf(state.bestTimes, state.bestTimes.length);
         this.bestNonTransferTimes = Arrays.copyOf(state.bestNonTransferTimes, state.bestNonTransferTimes.length);
         this.previousPatterns = Arrays.copyOf(state.previousPatterns, state.previousPatterns.length);
@@ -181,12 +191,16 @@ public class RaptorState {
         checkNotNull(previous, "Merge may only be called on a state with a previous round.");
         checkArgument(previous.departureTime == this.departureTime,
                 "Previous round should always have the same departure minute.");
-        int nStops = this.bestTimes.length;
-        for (int stop = 0; stop < nStops; stop++) {
+        // An unreached stop has default path labels. It cannot change a finite label, and
+        // merging two unreached labels would only copy the same defaults.
+        for (int stop = previous.nextReachableStop(0); stop >= 0; stop = previous.nextReachableStop(stop + 1)) {
             // When breaking a tie, prefer times from the previous round with fewer transfers.
             if (previous.bestTimes[stop] <= this.bestTimes[stop]) {
                 this.bestTimes[stop] = previous.bestTimes[stop];
                 this.transferStop[stop] = previous.transferStop[stop];
+                if (reachableStops != null && bestTimes[stop] != UNREACHED) {
+                    reachableStops.set(stop);
+                }
             }
             if (previous.bestNonTransferTimes[stop] <= this.bestNonTransferTimes[stop]) {
                 this.bestNonTransferTimes[stop] = previous.bestNonTransferTimes[stop];
@@ -240,6 +254,9 @@ public class RaptorState {
         // by an optimal arrival at the source station of the transfer.
         if (time < bestTimes[stop]) {
             bestTimes[stop] = time;
+            if (reachableStops != null) {
+                reachableStops.set(stop);
+            }
             if (transfer) {
                 transferStop[stop] = fromStop;
             } else {
@@ -284,10 +301,13 @@ public class RaptorState {
         // true. Clearing these could have some performance impact though, avoiding scanning some routes.
         if (ENABLE_OPTIMIZATION_CLEAR_LONG_PATHS) {
             int maxClockTime = departureTime + maxDurationSeconds;
-            for (int i = 0; i < bestTimes.length; i++) {
+            for (int i = nextReachableStop(0); i >= 0; i = nextReachableStop(i + 1)) {
                 if (bestTimes[i] >= maxClockTime) {
                     bestTimes[i] = UNREACHED;
                     transferStop[i] = -1;
+                    if (reachableStops != null) {
+                        reachableStops.clear(i);
+                    }
                 }
                 if (bestNonTransferTimes[i] >= maxClockTime) {
                     bestNonTransferTimes[i] = UNREACHED;
@@ -301,6 +321,14 @@ public class RaptorState {
         // Waiting times for reporting paths are not stored in this state, so they need no adjustment here. Only clock
         // times are retained, which remain valid at the decremented departure time. The longer initial wait implied by
         // an earlier departure is noted when waiting times are derived from the clock times during path reconstruction.
+    }
+
+    private int nextReachableStop(int fromIndex) {
+        if (reachableStops != null) {
+            return reachableStops.nextSetBit(fromIndex);
+        }
+        // States without an index inspect every stop.
+        return fromIndex < bestTimes.length ? fromIndex : -1;
     }
 
     /**

@@ -276,8 +276,10 @@ public class FastRaptorWorker {
      */
     private void initializeScheduleState (int departureTime) {
         this.scheduleState = new RaptorState[request.maxRides + 1];
+        boolean indexReachableStops = !retainPaths && !transit.hasFrequencies;
         for (int r = 0; r < scheduleState.length; r++) {
-            scheduleState[r] = new RaptorState(transit.getStopCount(), request.maxTripDurationMinutes * SECONDS_PER_MINUTE);
+            scheduleState[r] = new RaptorState(transit.getStopCount(),
+                    request.maxTripDurationMinutes * SECONDS_PER_MINUTE, indexReachableStops);
             scheduleState[r].departureTime = departureTime;
             scheduleState[r].previous = (r == 0) ? null : scheduleState[r - 1];
         }
