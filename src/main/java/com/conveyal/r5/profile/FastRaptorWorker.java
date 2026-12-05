@@ -937,8 +937,13 @@ public class FastRaptorWorker {
         }
         BitSet patternsToExplore = new BitSet();
         final int nStops = state.bestTimes.length;
-        for (int stop = 0; stop < nStops; stop++) {
-            if (!state.stopWasUpdated(stop, withinMinute)) continue;
+        // Within a departure minute the update bitset already contains exactly the stops to inspect.
+        // Across minutes, frequency searches still compare labels from different rounds.
+        for (int stop = withinMinute ? state.stopsUpdated.nextSetBit(0) : 0;
+             stop >= 0 && stop < nStops;
+             stop = withinMinute ? state.stopsUpdated.nextSetBit(stop + 1) : stop + 1
+        ) {
+            if (!withinMinute && !state.stopWasUpdated(stop, false)) continue;
             TIntIterator patternsAtStop = transit.patternsForStop.get(stop).iterator();
             while (patternsAtStop.hasNext()) {
                 int pattern = patternsAtStop.next();
