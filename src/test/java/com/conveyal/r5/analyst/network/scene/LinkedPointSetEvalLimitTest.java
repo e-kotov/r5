@@ -36,7 +36,7 @@ public class LinkedPointSetEvalLimitTest {
         scene = new Scene();
         SceneJunction mid = scene.junction("mid", 400, 0);
         // Side stub forces an intersection vertex at mid, splitting Main St into [0..400] and [400..1200].
-        scene.way(WayPreset.STREET).named("Main St").from(0, 0).via(mid).to(1200, 0);
+        scene.way(WayPreset.STREET).named("Main St").from(0, 0).via(mid).east(800);
         scene.way(WayPreset.FOOTPATH).named("Mid Stub").from(mid).south(50);
         streetLayer = scene.buildStreetLayer();
 
