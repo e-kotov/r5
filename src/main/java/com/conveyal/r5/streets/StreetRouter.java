@@ -858,7 +858,12 @@ public class StreetRouter implements Cloneable {
         return destinationSplit;
     }
 
-    public Split getOriginSplit() { return originSplit; }
+    public Split getOriginSplit() {
+        if (originSplit != null) {
+            originSplit.timeLimitSeconds = timeLimitSeconds;
+        }
+        return originSplit;
+    }
 
     /**
      * Given the geographic coordinates of a starting point...

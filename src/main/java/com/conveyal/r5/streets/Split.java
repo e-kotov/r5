@@ -49,6 +49,13 @@ public class Split {
     public int vertex1; // the vertex at the end of the chosen edge
 
     /**
+     * Time limit in seconds carried from the StreetRouter that produced this origin split,
+     * or 0 when no time limit applies. Allows 4-arg LinkedPointSet.eval callers (such as
+     * r5r's R5TravelTimeComputer) to enforce the per-leg limit without breaking binary compatibility.
+     */
+    public int timeLimitSeconds = 0;
+
+    /**
      * Copy all the fields in another Split into this one.
      * This avoids creating large amounts of tiny short-lived objects.
      * Does not copy distanceToEdge_mm, because this is only set at the very end of the operation, on the winning Split.
